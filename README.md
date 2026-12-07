@@ -1,8 +1,12 @@
 # UClock — Windows 11 (26H2) 対応 カスタムタスクバー時計
 
+![UClock アイコン](docs/banner.png)
+
 Windows 11 の XAML ベース新タスクバー（上配置・細い状態を含む）に対応した、軽量・完全ポータブルなカスタムタスクバー時計です。
 
 ## 主な特徴
+
+![UClock 時計書式の設定画面](docs/settings-ui.png)
 
 - **完全ポータブル・外部依存ゼロ（`/MT` 静的リンク）**: 配布は `UClock.exe` と `UClockCore.dll` の 2 ファイルのみ。Visual C++ 再頒布可能パッケージ未導入の Windows 11 PC でもそのまま動作し、初回起動時に `uclock.ini` を自動生成します。
 - **XAML TAP 注入（`InitializeXamlDiagnosticsEx`）**: PDB シンボルや外部フックライブラリに依存せず、`explorer.exe` 内の XAML ビジュアルツリーへ安全に接続します。
@@ -82,3 +86,5 @@ build\bin\Release\
 ## ライセンス
 
 [MIT License](LICENSE) — Copyright (c) 2026 chiroru
+
+フォーク・改造・再配布・Issue / PR など自由にご活用ください！
