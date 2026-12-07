@@ -12,6 +12,7 @@
 #include <cwctype>
 #include <limits>
 #include <string_view>
+#include <unordered_set>
 
 namespace uclock::core {
 
@@ -160,12 +161,207 @@ void ClockVisualController::OnElementAdded(
 }
 
 void ClockVisualController::OnElementRemoved(InstanceHandle handle) {
+    if (handle == 0) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(m_mutex);
     m_bindings.erase(
         std::remove_if(m_bindings.begin(), m_bindings.end(), [handle](const std::shared_ptr<ClockBinding>& b) {
             return b && b->sourceHandle == handle;
         }),
         m_bindings.end());
+}
+
+bool ClockVisualController::HasBindings() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return !m_bindings.empty();
+}
+
+void ClockVisualController::ScanSubtreeForClockOnUiThread(
+    const xaml::DependencyObject& node,
+    bool dumpTree) {
+    if (m_shuttingDown.load() || !node) {
+        return;
+    }
+
+    try {
+        const std::wstring typeStr = winrt::get_class_name(node).c_str();
+        std::wstring nameStr;
+        auto fe = node.try_as<xaml::FrameworkElement>();
+        if (fe) {
+            nameStr = fe.Name().c_str();
+        }
+
+        if (dumpTree) {
+            if (ContainsCaseInsensitive(typeStr, L"Clock") ||
+                ContainsCaseInsensitive(typeStr, L"DateTime") ||
+                ContainsCaseInsensitive(typeStr, L"SystemTray") ||
+                ContainsCaseInsensitive(typeStr, L"TextBlock") ||
+                ContainsCaseInsensitive(nameStr, L"Clock") ||
+                ContainsCaseInsensitive(nameStr, L"Time") ||
+                ContainsCaseInsensitive(nameStr, L"Date")) {
+                Logger::Info(L"[FallbackTree] Type=" + typeStr + L" Name=" + nameStr);
+            }
+        }
+
+        if (fe && IsCandidateClockElement(typeStr, nameStr)) {
+            TryAttachElementOnUiThread(fe, 0);
+        }
+
+        const int32_t count = media::VisualTreeHelper::GetChildrenCount(node);
+        for (int32_t i = 0; i < count; ++i) {
+            auto child = media::VisualTreeHelper::GetChild(node, i);
+            ScanSubtreeForClockOnUiThread(child, dumpTree);
+        }
+    } catch (...) {
+    }
+}
+
+bool ClockVisualController::AttachViaDiagnosticsFallback(IXamlDiagnostics* diag) {
+    if (m_shuttingDown.load() || !diag) {
+        return false;
+    }
+
+    std::vector<xaml::DependencyObject> seedObjects;
+    coreui::CoreDispatcher dispatcher{ nullptr };
+
+    // 1. IXamlDiagnostics::GetDispatcher から UI スレッドディスパッチャを取得
+    try {
+        winrt::com_ptr<IInspectable> dispObj;
+        if (SUCCEEDED(diag->GetDispatcher(dispObj.put())) && dispObj) {
+            dispatcher = dispObj.try_as<coreui::CoreDispatcher>();
+        }
+    } catch (...) {
+    }
+
+    // 2. IXamlDiagnostics::GetUiLayer から UI レイヤーを取得
+    try {
+        winrt::com_ptr<IInspectable> layerObj;
+        if (SUCCEEDED(diag->GetUiLayer(layerObj.put())) && layerObj) {
+            if (auto dep = layerObj.try_as<xaml::DependencyObject>()) {
+                seedObjects.push_back(dep);
+                if (!dispatcher) {
+                    dispatcher = dep.Dispatcher();
+                }
+            }
+        }
+    } catch (...) {
+    }
+
+    // 3. タスクバーウィンドウ群（メイン＋サブモニター）の矩形で HitTest を実行して要素を取得
+    std::vector<RECT> probeRects;
+    auto addTrayRects = [&](HWND hwnd) {
+        if (!hwnd) return;
+        RECT screenRc{};
+        if (GetWindowRect(hwnd, &screenRc)) {
+            probeRects.push_back(screenRc);
+        }
+        RECT clientRc{};
+        if (GetClientRect(hwnd, &clientRc) && (clientRc.right > clientRc.left) && (clientRc.bottom > clientRc.top)) {
+            probeRects.push_back(clientRc);
+        }
+    };
+
+    addTrayRects(FindWindowW(L"Shell_TrayWnd", nullptr));
+    HWND secTray = nullptr;
+    while ((secTray = FindWindowExW(nullptr, secTray, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+        addTrayRects(secTray);
+    }
+
+    std::unordered_set<InstanceHandle> seenHandles;
+    for (const RECT& rc : probeRects) {
+        unsigned int hitCount = 0;
+        InstanceHandle* handles = nullptr;
+        if (SUCCEEDED(diag->HitTest(rc, &hitCount, &handles)) && handles) {
+            for (unsigned int i = 0; i < hitCount; ++i) {
+                if (!seenHandles.insert(handles[i]).second) {
+                    continue;
+                }
+                winrt::com_ptr<IInspectable> rawObj;
+                if (SUCCEEDED(diag->GetIInspectableFromHandle(handles[i], rawObj.put())) && rawObj) {
+                    if (auto dep = rawObj.try_as<xaml::DependencyObject>()) {
+                        seedObjects.push_back(dep);
+                        if (!dispatcher) {
+                            try {
+                                dispatcher = dep.Dispatcher();
+                            } catch (...) {
+                            }
+                        }
+                    }
+                }
+            }
+            CoTaskMemFree(handles);
+        }
+    }
+
+    if (!dispatcher) {
+        Logger::Warn(L"フォールバック探索: CoreDispatcher を取得できませんでした。");
+        return false;
+    }
+
+    bool dumpTree = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        dumpTree = m_config.dumpVisualTree;
+    }
+
+    auto runScan = [this, seedObjects, dumpTree]() {
+        try {
+            std::unordered_set<void*> scannedRoots;
+            auto climbAndScan = [&](const xaml::DependencyObject& startObj) {
+                if (!startObj) return;
+                xaml::DependencyObject root = startObj;
+                for (int guard = 0; guard < 64; ++guard) {
+                    auto parent = media::VisualTreeHelper::GetParent(root);
+                    if (!parent) break;
+                    root = parent;
+                }
+                void* rootKey = winrt::get_abi(root);
+                if (scannedRoots.insert(rootKey).second) {
+                    ScanSubtreeForClockOnUiThread(root, dumpTree);
+                }
+            };
+
+            for (const auto& seed : seedObjects) {
+                climbAndScan(seed);
+            }
+
+            // 念のため現在の XAML Window ルートからも走査
+            try {
+                if (auto win = xaml::Window::Current()) {
+                    if (auto content = win.Content()) {
+                        climbAndScan(content);
+                    }
+                }
+            } catch (...) {
+            }
+        } catch (const winrt::hresult_error& e) {
+            Logger::Warn(L"フォールバック探索中に WinRT 例外: " + std::wstring(e.message().c_str()));
+        } catch (...) {
+        }
+    };
+
+    if (dispatcher.HasThreadAccess()) {
+        runScan();
+    } else {
+        HANDLE hDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        try {
+            auto selfStrong = shared_from_this();
+            dispatcher.RunAsync(coreui::CoreDispatcherPriority::Normal, [selfStrong, runScan, hDone]() {
+                runScan();
+                if (hDone) SetEvent(hDone);
+            });
+            if (hDone) {
+                WaitForSingleObject(hDone, 4000);
+            }
+        } catch (...) {
+        }
+        if (hDone) {
+            CloseHandle(hDone);
+        }
+    }
+
+    return HasBindings();
 }
 
 void ClockVisualController::CollectTextBlocks(

@@ -42,6 +42,12 @@ public:
     // IVisualTreeServiceCallback2::OnVisualTreeChange (Remove) から呼ばれる
     void OnElementRemoved(InstanceHandle handle);
 
+    // AdviseVisualTreeChange が他ツール (TranslucentTB 等) と競合した際の直接探索フォールバック
+    bool AttachViaDiagnosticsFallback(IXamlDiagnostics* diag);
+
+    // 1 つ以上の時計要素へアタッチ済みか確認
+    bool HasBindings() const;
+
     // uclock.ini の再読み込みを XAML UI スレッド上で反映
     void RequestReloadConfig();
 
@@ -115,6 +121,9 @@ private:
     void CollectTextBlocks(
         const winrt::Windows::UI::Xaml::DependencyObject& root,
         std::vector<winrt::Windows::UI::Xaml::Controls::TextBlock>& outBlocks) const;
+    void ScanSubtreeForClockOnUiThread(
+        const winrt::Windows::UI::Xaml::DependencyObject& node,
+        bool dumpTree);
     void ApplyStyleAndText(ClockBinding& binding, const UClockConfig& cfg);
     void UpdateClockTextOnly(ClockBinding& binding, const UClockConfig& cfg);
     void RestoreBindingOnUiThread(ClockBinding& binding);

@@ -23,7 +23,7 @@ BEGIN
         BLOCK "041104b0"
         BEGIN
             VALUE "CompanyName",      "chiroru"
-            VALUE "FileDescription",  "UClock - Windows 11 カスタムタスクバー時計"
+            VALUE "FileDescription",  "UClock"
             VALUE "FileVersion",      "1.0.0.0"
             VALUE "InternalName",     "UClock.exe"
             VALUE "LegalCopyright",   "Copyright (C) 2026 chiroru"

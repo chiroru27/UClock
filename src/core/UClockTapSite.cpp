@@ -18,7 +18,13 @@ void SignalNamedEvent(const wchar_t* eventName) {
     }
 }
 
-struct MonitorThreadContext {
+std::wstring FormatHr(HRESULT hr) {
+    std::wostringstream oss;
+    oss << L"0x" << std::hex << std::uppercase << static_cast<unsigned long>(hr);
+    return oss.str();
+}
+
+struct WorkerThreadContext {
     winrt::com_ptr<UClockTapSite> site;
 };
 
@@ -29,9 +35,9 @@ UClockTapSite::UClockTapSite(HMODULE dllModule)
 
 UClockTapSite::~UClockTapSite() {
     ShutdownAndRestore();
-    if (m_monitorThread) {
-        CloseHandle(m_monitorThread);
-        m_monitorThread = nullptr;
+    if (m_workerThread) {
+        CloseHandle(m_workerThread);
+        m_workerThread = nullptr;
     }
 }
 
@@ -55,39 +61,34 @@ HRESULT STDMETHODCALLTYPE UClockTapSite::SetSite(IUnknown* pUnkSite) {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_shutdownStarted.store(false);
             m_stopMonitor.store(false);
+            m_visualTreeAdvised.store(false);
 
             m_site.copy_from(pUnkSite);
 
             HRESULT hr = pUnkSite->QueryInterface(IID_PPV_ARGS(m_xamlDiagnostics.put()));
             if (FAILED(hr) || !m_xamlDiagnostics) {
-                Logger::Error(L"IXamlDiagnostics の取得に失敗しました。");
+                Logger::Error(L"IXamlDiagnostics の取得に失敗しました: hr=" + FormatHr(hr));
                 return hr;
             }
 
-            hr = m_xamlDiagnostics->QueryInterface(IID_PPV_ARGS(m_visualTreeService.put()));
-            if (FAILED(hr) || !m_visualTreeService) {
-                Logger::Error(L"IVisualTreeService3 の取得に失敗しました。");
-                return hr;
+            // IVisualTreeService3 を優先取得し、不可の場合は基底 IVisualTreeService へフォールバック
+            winrt::com_ptr<IVisualTreeService3> vts3;
+            hr = m_xamlDiagnostics->QueryInterface(IID_PPV_ARGS(vts3.put()));
+            if (SUCCEEDED(hr) && vts3) {
+                m_visualTreeService = vts3;
+            } else {
+                hr = m_xamlDiagnostics->QueryInterface(IID_PPV_ARGS(m_visualTreeService.put()));
+                if (FAILED(hr) || !m_visualTreeService) {
+                    Logger::Warn(L"IVisualTreeService の取得に失敗しました (hr=" + FormatHr(hr) + L")。フォールバック探索を試みます。");
+                }
             }
 
             m_controller = std::make_shared<ClockVisualController>(m_dllModule, cfg);
         }
 
-        // XAML ビジュアルツリーの変更通知を購読（既存ツリー要素も一括通知される）
-        HRESULT adviseHr = m_visualTreeService->AdviseVisualTreeChange(
-            static_cast<IVisualTreeServiceCallback2*>(this));
-        if (FAILED(adviseHr)) {
-            Logger::Error(L"AdviseVisualTreeChange の登録に失敗しました。");
-            ShutdownAndRestore();
-            return adviseHr;
-        }
-
-        // 終了・設定再読み込み用の IPC 監視スレッドを起動
-        StartIpcMonitorThread();
-
-        // ローダーへ初期化完了を通知
-        SignalNamedEvent(ipc::kReadyEventName);
-        Logger::Info(L"UClockCore の XAML 監視を開始しました。");
+        // AdviseVisualTreeChange は SetSite 内で同期実行するとスレッド競合で失敗する場合があるため、
+        // 専用ワーカースレッドから安全に初期化＋IPC 監視を行う
+        StartWorkerThread();
         return S_OK;
     } catch (const winrt::hresult_error& e) {
         Logger::Error(L"SetSite で WinRT 例外が発生: " + std::wstring(e.message().c_str()));
@@ -153,23 +154,79 @@ HRESULT STDMETHODCALLTYPE UClockTapSite::OnElementStateChanged(
     return S_OK;
 }
 
-void UClockTapSite::StartIpcMonitorThread() {
-    auto* ctx = new MonitorThreadContext();
+void UClockTapSite::StartWorkerThread() {
+    auto* ctx = new WorkerThreadContext();
     ctx->site = get_strong();
 
     auto threadProc = [](LPVOID param) -> DWORD {
-        std::unique_ptr<MonitorThreadContext> context(reinterpret_cast<MonitorThreadContext*>(param));
+        std::unique_ptr<WorkerThreadContext> context(reinterpret_cast<WorkerThreadContext*>(param));
         if (context && context->site) {
-            context->site->IpcMonitorLoop();
+            context->site->WorkerThreadMain();
         }
         return 0;
     };
 
-    m_monitorThread = CreateThread(nullptr, 0, threadProc, ctx, 0, nullptr);
-    if (!m_monitorThread) {
+    m_workerThread = CreateThread(nullptr, 0, threadProc, ctx, 0, nullptr);
+    if (!m_workerThread) {
         delete ctx;
-        Logger::Error(L"IPC 監視スレッドの起動に失敗しました。");
+        Logger::Error(L"初期化・IPC 監視スレッドの起動に失敗しました。");
+        ShutdownAndRestore();
     }
+}
+
+void UClockTapSite::WorkerThreadMain() {
+    std::shared_ptr<ClockVisualController> controller;
+    winrt::com_ptr<IXamlDiagnostics> diag;
+    winrt::com_ptr<IVisualTreeService> treeService;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        controller = m_controller;
+        diag = m_xamlDiagnostics;
+        treeService = m_visualTreeService;
+    }
+
+    bool ready = false;
+
+    // 第 1 ルート: XAML ビジュアルツリー変更通知の購読
+    if (treeService) {
+        const HRESULT adviseHr = treeService->AdviseVisualTreeChange(
+            static_cast<IVisualTreeServiceCallback2*>(this));
+        if (SUCCEEDED(adviseHr)) {
+            m_visualTreeAdvised.store(true);
+            ready = true;
+            Logger::Info(L"UClockCore の XAML 監視 (AdviseVisualTreeChange) を開始しました。");
+        } else {
+            Logger::Warn(
+                L"AdviseVisualTreeChange の登録に失敗しました (hr=" + FormatHr(adviseHr) +
+                L")。他ツール (TranslucentTB 等) との競合回避のため直接探索へフォールバックします。");
+        }
+    }
+
+    // 第 2 ルート: TranslucentTB 等と競合した場合の直接 XAML ツリー探索フォールバック
+    if (!ready && controller && diag) {
+        for (int attempt = 1; attempt <= 5 && !m_stopMonitor.load(); ++attempt) {
+            if (controller->AttachViaDiagnosticsFallback(diag.get())) {
+                ready = true;
+                Logger::Info(L"フォールバック直接探索でタスクバー時計へのアタッチに成功しました。");
+                break;
+            }
+            if (attempt < 5) {
+                Sleep(500);
+            }
+        }
+    }
+
+    if (!ready) {
+        Logger::Error(L"タスクバー時計への接続に失敗しました（通常監視・フォールバック探索ともに不可）。");
+        ShutdownAndRestore();
+        return;
+    }
+
+    // ローダーへ初期化完了を通知
+    SignalNamedEvent(ipc::kReadyEventName);
+
+    // 終了・設定再読み込み用の IPC 監視ループ
+    IpcMonitorLoop();
 }
 
 void UClockTapSite::IpcMonitorLoop() {
@@ -215,7 +272,7 @@ void UClockTapSite::ShutdownAndRestore() {
     m_stopMonitor.store(true);
 
     std::shared_ptr<ClockVisualController> controller;
-    winrt::com_ptr<IVisualTreeService3> treeService;
+    winrt::com_ptr<IVisualTreeService> treeService;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         controller = std::move(m_controller);
@@ -225,7 +282,7 @@ void UClockTapSite::ShutdownAndRestore() {
     }
 
     try {
-        if (treeService) {
+        if (treeService && m_visualTreeAdvised.exchange(false)) {
             treeService->UnadviseVisualTreeChange(
                 static_cast<IVisualTreeServiceCallback2*>(this));
         }

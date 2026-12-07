@@ -45,7 +45,8 @@ public:
         LPCWSTR context) override;
 
 private:
-    void StartIpcMonitorThread();
+    void StartWorkerThread();
+    void WorkerThreadMain();
     void IpcMonitorLoop();
     void ShutdownAndRestore();
 
@@ -53,13 +54,14 @@ private:
     std::mutex m_mutex;
     std::atomic<bool> m_shutdownStarted{ false };
     std::atomic<bool> m_stopMonitor{ false };
+    std::atomic<bool> m_visualTreeAdvised{ false };
 
     winrt::com_ptr<IUnknown> m_site;
     winrt::com_ptr<IXamlDiagnostics> m_xamlDiagnostics;
-    winrt::com_ptr<IVisualTreeService3> m_visualTreeService;
+    winrt::com_ptr<IVisualTreeService> m_visualTreeService;
 
     std::shared_ptr<ClockVisualController> m_controller;
-    HANDLE m_monitorThread = nullptr;
+    HANDLE m_workerThread = nullptr;
 };
 
 } // namespace uclock::core

@@ -131,33 +131,69 @@ HRESULT XamlInjector::InjectTap(
         return HRESULT_FROM_WIN32(err);
     }
 
+    HANDLE hReady = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, ipc::kReadyEventName);
+    HANDLE hCleanupDone = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, ipc::kCleanupDoneEventName);
+
     HRESULT hr = E_FAIL;
-    for (int attempt = 1; attempt <= maxRetries; ++attempt) {
+    bool attachedReady = false;
+
+    for (int attempt = 1; attempt <= maxRetries && !attachedReady; ++attempt) {
         Logger::Info(
             L"XAML TAP 注入を試行中 (" + std::to_wstring(attempt) + L"/" +
             std::to_wstring(maxRetries) + L") PID=" + std::to_wstring(explorerPid));
 
-        hr = pfnInit(
-            ipc::kXamlDiagEndpoint,
-            explorerPid,
-            xamlDiagDll.c_str(),
-            tapDllFullPath.c_str(),
-            ipc::kTapClsid,
-            L"");
+        // TranslucentTB 等と接続スロットが競合しないよう VisualDiagConnection1〜32 を順に探索
+        for (int connIdx = 1; connIdx <= 32; ++connIdx) {
+            const std::wstring endpoint = L"VisualDiagConnection" + std::to_wstring(connIdx);
 
-        if (SUCCEEDED(hr)) {
-            Logger::Info(L"InitializeXamlDiagnosticsEx が成功しました。");
-            break;
+            if (hReady) ResetEvent(hReady);
+            if (hCleanupDone) ResetEvent(hCleanupDone);
+
+            hr = pfnInit(
+                endpoint.c_str(),
+                explorerPid,
+                xamlDiagDll.c_str(),
+                tapDllFullPath.c_str(),
+                ipc::kTapClsid,
+                L"");
+
+            if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) {
+                continue;
+            }
+
+            if (FAILED(hr)) {
+                Logger::Warn(endpoint + L" 注入失敗: hr=" + FormatHr(hr));
+                continue;
+            }
+
+            Logger::Info(endpoint + L" への InitializeXamlDiagnosticsEx が成功しました。準備完了を待機します。");
+
+            if (hReady && hCleanupDone) {
+                HANDLE waitHandles[2] = { hReady, hCleanupDone };
+                const DWORD waitRes = WaitForMultipleObjects(2, waitHandles, FALSE, 5000);
+                if (waitRes == WAIT_OBJECT_0) {
+                    Logger::Info(endpoint + L" で UClockCore の接続準備が完了しました。");
+                    attachedReady = true;
+                    hr = S_OK;
+                    break;
+                }
+                Logger::Warn(endpoint + L" では UClockCore の初期化が完了しませんでした。次のスロットを試行します。");
+                hr = E_FAIL;
+            } else {
+                attachedReady = true;
+                break;
+            }
         }
 
-        Logger::Warn(L"InitializeXamlDiagnosticsEx 失敗: hr=" + FormatHr(hr));
-        if (attempt < maxRetries) {
+        if (!attachedReady && attempt < maxRetries) {
             Sleep(1000);
         }
     }
 
+    if (hCleanupDone) CloseHandle(hCleanupDone);
+    if (hReady) CloseHandle(hReady);
     FreeLibrary(hXamlMod);
-    return hr;
+    return attachedReady ? S_OK : (FAILED(hr) ? hr : E_FAIL);
 }
 
 } // namespace uclock::loader
