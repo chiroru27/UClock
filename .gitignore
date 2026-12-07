@@ -1,0 +1,25 @@
+# CMake / Visual Studio ビルド成果物
+build/
+out/
+.vs/
+CMakeUserPresets.json
+*.vcxproj.user
+
+# 実行時生成ファイル・ログ
+*.log
+uclock.log
+
+# 配布パッケージ・一時ファイル
+*.zip
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.exe
+*.dll
+
+# OS・エディタ固有
+.DS_Store
+Thumbs.db
+desktop.ini

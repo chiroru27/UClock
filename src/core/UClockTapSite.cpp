@@ -1,0 +1,245 @@
+#include "core/UClockTapSite.h"
+#include "core/ClockVisualController.h"
+#include "common/Config.h"
+#include "common/IpcProtocol.h"
+#include "common/Logger.h"
+
+#include <sstream>
+
+namespace uclock::core {
+
+namespace {
+
+void SignalNamedEvent(const wchar_t* eventName) {
+    HANDLE hEvent = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName);
+    if (hEvent) {
+        SetEvent(hEvent);
+        CloseHandle(hEvent);
+    }
+}
+
+struct MonitorThreadContext {
+    winrt::com_ptr<UClockTapSite> site;
+};
+
+} // namespace
+
+UClockTapSite::UClockTapSite(HMODULE dllModule)
+    : m_dllModule(dllModule) {}
+
+UClockTapSite::~UClockTapSite() {
+    ShutdownAndRestore();
+    if (m_monitorThread) {
+        CloseHandle(m_monitorThread);
+        m_monitorThread = nullptr;
+    }
+}
+
+HRESULT STDMETHODCALLTYPE UClockTapSite::SetSite(IUnknown* pUnkSite) {
+    try {
+        if (!pUnkSite) {
+            Logger::Info(L"SetSite(nullptr) を受信しました。クリーンアップを実行します。");
+            ShutdownAndRestore();
+            return S_OK;
+        }
+
+        const std::wstring baseDir = ConfigManager::GetModuleDirectory(m_dllModule);
+        const std::wstring iniPath = baseDir + L"\\uclock.ini";
+        const std::wstring logPath = baseDir + L"\\uclock.log";
+        const UClockConfig cfg = ConfigManager::Load(iniPath);
+
+        Logger::Initialize(logPath, cfg.enableLog);
+        Logger::Info(L"=== UClockCore SetSite 開始 ===");
+
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_shutdownStarted.store(false);
+            m_stopMonitor.store(false);
+
+            m_site.copy_from(pUnkSite);
+
+            HRESULT hr = pUnkSite->QueryInterface(IID_PPV_ARGS(m_xamlDiagnostics.put()));
+            if (FAILED(hr) || !m_xamlDiagnostics) {
+                Logger::Error(L"IXamlDiagnostics の取得に失敗しました。");
+                return hr;
+            }
+
+            hr = m_xamlDiagnostics->QueryInterface(IID_PPV_ARGS(m_visualTreeService.put()));
+            if (FAILED(hr) || !m_visualTreeService) {
+                Logger::Error(L"IVisualTreeService3 の取得に失敗しました。");
+                return hr;
+            }
+
+            m_controller = std::make_shared<ClockVisualController>(m_dllModule, cfg);
+        }
+
+        // XAML ビジュアルツリーの変更通知を購読（既存ツリー要素も一括通知される）
+        HRESULT adviseHr = m_visualTreeService->AdviseVisualTreeChange(
+            static_cast<IVisualTreeServiceCallback2*>(this));
+        if (FAILED(adviseHr)) {
+            Logger::Error(L"AdviseVisualTreeChange の登録に失敗しました。");
+            ShutdownAndRestore();
+            return adviseHr;
+        }
+
+        // 終了・設定再読み込み用の IPC 監視スレッドを起動
+        StartIpcMonitorThread();
+
+        // ローダーへ初期化完了を通知
+        SignalNamedEvent(ipc::kReadyEventName);
+        Logger::Info(L"UClockCore の XAML 監視を開始しました。");
+        return S_OK;
+    } catch (const winrt::hresult_error& e) {
+        Logger::Error(L"SetSite で WinRT 例外が発生: " + std::wstring(e.message().c_str()));
+        return e.code();
+    } catch (...) {
+        Logger::Error(L"SetSite で不明な例外が発生しました。");
+        return E_FAIL;
+    }
+}
+
+HRESULT STDMETHODCALLTYPE UClockTapSite::GetSite(REFIID riid, void** ppvSite) {
+    if (!ppvSite) return E_POINTER;
+    *ppvSite = nullptr;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_site) return E_FAIL;
+    return m_site->QueryInterface(riid, ppvSite);
+}
+
+HRESULT STDMETHODCALLTYPE UClockTapSite::OnVisualTreeChange(
+    ParentChildRelation /*relation*/,
+    VisualElement element,
+    VisualMutationType mutationType) {
+    if (m_shutdownStarted.load()) {
+        return S_OK;
+    }
+
+    try {
+        std::shared_ptr<ClockVisualController> controller;
+        winrt::com_ptr<IXamlDiagnostics> diag;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            controller = m_controller;
+            diag = m_xamlDiagnostics;
+        }
+
+        if (!controller || !diag) {
+            return S_OK;
+        }
+
+        if (mutationType == Add) {
+            controller->OnElementAdded(
+                diag.get(),
+                element.Handle,
+                element.Type ? element.Type : L"",
+                element.Name ? element.Name : L"");
+        } else if (mutationType == Remove) {
+            controller->OnElementRemoved(element.Handle);
+        }
+    } catch (const winrt::hresult_error& e) {
+        Logger::Warn(L"OnVisualTreeChange 例外: " + std::wstring(e.message().c_str()));
+    } catch (...) {
+        // explorer.exe を絶対に道連れクラッシュさせない
+    }
+
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE UClockTapSite::OnElementStateChanged(
+    InstanceHandle /*element*/,
+    VisualElementState /*elementState*/,
+    LPCWSTR /*context*/) {
+    return S_OK;
+}
+
+void UClockTapSite::StartIpcMonitorThread() {
+    auto* ctx = new MonitorThreadContext();
+    ctx->site = get_strong();
+
+    auto threadProc = [](LPVOID param) -> DWORD {
+        std::unique_ptr<MonitorThreadContext> context(reinterpret_cast<MonitorThreadContext*>(param));
+        if (context && context->site) {
+            context->site->IpcMonitorLoop();
+        }
+        return 0;
+    };
+
+    m_monitorThread = CreateThread(nullptr, 0, threadProc, ctx, 0, nullptr);
+    if (!m_monitorThread) {
+        delete ctx;
+        Logger::Error(L"IPC 監視スレッドの起動に失敗しました。");
+    }
+}
+
+void UClockTapSite::IpcMonitorLoop() {
+    HANDLE hShutdown = CreateEventW(nullptr, TRUE, FALSE, ipc::kShutdownEventName);
+    HANDLE hReload = CreateEventW(nullptr, FALSE, FALSE, ipc::kReloadConfigEventName);
+
+    if (!hShutdown || !hReload) {
+        if (hShutdown) CloseHandle(hShutdown);
+        if (hReload) CloseHandle(hReload);
+        return;
+    }
+
+    HANDLE handles[2] = { hShutdown, hReload };
+    while (!m_stopMonitor.load()) {
+        const DWORD res = WaitForMultipleObjects(2, handles, FALSE, 500);
+        if (res == WAIT_OBJECT_0) {
+            Logger::Info(L"終了イベントを受信しました。時計を標準状態へ復元します。");
+            ShutdownAndRestore();
+            break;
+        } else if (res == WAIT_OBJECT_0 + 1) {
+            Logger::Info(L"設定再読み込みイベントを受信しました。");
+            std::shared_ptr<ClockVisualController> controller;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                controller = m_controller;
+            }
+            if (controller) {
+                controller->RequestReloadConfig();
+            }
+        }
+    }
+
+    CloseHandle(hReload);
+    CloseHandle(hShutdown);
+}
+
+void UClockTapSite::ShutdownAndRestore() {
+    bool expected = false;
+    if (!m_shutdownStarted.compare_exchange_strong(expected, true)) {
+        return;
+    }
+
+    m_stopMonitor.store(true);
+
+    std::shared_ptr<ClockVisualController> controller;
+    winrt::com_ptr<IVisualTreeService3> treeService;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        controller = std::move(m_controller);
+        treeService = std::move(m_visualTreeService);
+        m_xamlDiagnostics = nullptr;
+        m_site = nullptr;
+    }
+
+    try {
+        if (treeService) {
+            treeService->UnadviseVisualTreeChange(
+                static_cast<IVisualTreeServiceCallback2*>(this));
+        }
+    } catch (...) {
+        // 解除時例外は無視して続行
+    }
+
+    if (controller) {
+        controller->ShutdownAndRestore();
+    }
+
+    // ローダーへクリーンアップ完了を通知
+    SignalNamedEvent(ipc::kCleanupDoneEventName);
+    Logger::Info(L"=== UClockCore クリーンアップ完了 ===");
+}
+
+} // namespace uclock::core
