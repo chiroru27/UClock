@@ -470,6 +470,9 @@ bool ReadControlsIntoConfig(HWND hwnd, const SettingsWindowState& state, UClockC
 }
 
 bool SaveAndApply(HWND hwnd, SettingsWindowState& state) {
+    // 別の設定画面（クイックアクション等）で更新された項目を消さないよう最新値を再読み込み
+    state.baseConfig = ConfigManager::Load(state.iniPath);
+
     UClockConfig cfg;
     std::wstring err;
     if (!ReadControlsIntoConfig(hwnd, state, cfg, err)) {
@@ -560,7 +563,7 @@ void BuildChildControls(HWND hwnd, SettingsWindowState& state) {
 
     // 1. リアルタイムプレビュー枠
     CreateChild(
-        hwnd, state.hInstance, L"BUTTON", L"表示プレビュー（タスクバー風）",
+        hwnd, state.hInstance, L"BUTTON", L"表示プレビュー",
         BS_GROUPBOX, 0, margin, y, contentW, S(78), 0, state.uiFont);
 
     CreateChild(
@@ -731,7 +734,7 @@ void BuildChildControls(HWND hwnd, SettingsWindowState& state) {
     // 最下部の控えめなバージョン＆コピーライト表記
     y += btnH + S(10);
     CreateChild(
-        hwnd, state.hInstance, L"STATIC", L"UClock v1.0.0  \u00A9 2026 chiroru",
+        hwnd, state.hInstance, L"STATIC", L"UClock v1.1.0  \u00A9 2026 chiroru",
         SS_RIGHT | SS_NOPREFIX, 0,
         margin, y, contentW, S(18), kIdCopyrightText, state.helpFont);
 }

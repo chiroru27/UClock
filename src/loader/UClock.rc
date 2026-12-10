@@ -10,8 +10,8 @@ IDR_DEFAULT_INI RCDATA "../../config/uclock.ini"
 
 // バージョン情報リソース
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION 1,1,0,0
+ PRODUCTVERSION 1,1,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -24,12 +24,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "chiroru"
             VALUE "FileDescription",  "UClock"
-            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "FileVersion",      "1.1.0.0"
             VALUE "InternalName",     "UClock.exe"
             VALUE "LegalCopyright",   "Copyright (C) 2026 chiroru"
             VALUE "OriginalFilename", "UClock.exe"
             VALUE "ProductName",      "UClock"
-            VALUE "ProductVersion",   "1.0.0.0"
+            VALUE "ProductVersion",   "1.1.0.0"
         END
     END
     BLOCK "VarFileInfo"

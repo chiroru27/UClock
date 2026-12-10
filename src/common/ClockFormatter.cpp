@@ -190,4 +190,183 @@ std::wstring ClockFormatter::FormatNow(
     return Format(pattern, st, locale);
 }
 
+namespace {
+
+bool IsAsciiAlpha(wchar_t ch) {
+    return (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z');
+}
+
+// {...} を含まない文字列が「純粋な日時書式パターン」かを判定（一般英単語の誤爆を防止）
+bool LooksLikePureDateTimePattern(const std::wstring& s) {
+    bool foundToken = false;
+    size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] == L'"') {
+            ++i;
+            while (i < s.size() && s[i] != L'"') ++i;
+            if (i < s.size()) ++i;
+            continue;
+        }
+        if (s[i] == L'\\' && i + 1 < s.size()) {
+            i += 2;
+            continue;
+        }
+        if (StartsWithAt(s, i, L"yyyy") || StartsWithAt(s, i, L"mmmm") || StartsWithAt(s, i, L"dddd")) {
+            foundToken = true;
+            i += 4;
+            continue;
+        }
+        if (StartsWithAt(s, i, L"mmm") || StartsWithAt(s, i, L"ddd")) {
+            foundToken = true;
+            i += 3;
+            continue;
+        }
+        if (StartsWithAt(s, i, L"yy") || StartsWithAt(s, i, L"mm") || StartsWithAt(s, i, L"dd") ||
+            StartsWithAt(s, i, L"HH") || StartsWithAt(s, i, L"hh") || StartsWithAt(s, i, L"nn") ||
+            StartsWithAt(s, i, L"ss") || StartsWithAt(s, i, L"tt")) {
+            foundToken = true;
+            i += 2;
+            continue;
+        }
+        if (s[i] == L'm' || s[i] == L'd' || s[i] == L'H' || s[i] == L'h' || s[i] == L'n' || s[i] == L's') {
+            // 前後に別の英字が続いていなければ単体日時トークンとみなす
+            const bool prevAlpha = (i > 0 && IsAsciiAlpha(s[i - 1]));
+            const bool nextAlpha = (i + 1 < s.size() && IsAsciiAlpha(s[i + 1]));
+            if (prevAlpha || nextAlpha) {
+                return false;
+            }
+            foundToken = true;
+            ++i;
+            continue;
+        }
+        if (IsAsciiAlpha(s[i])) {
+            // 日時トークン以外の英字が含まれていれば一般テキスト扱い
+            return false;
+        }
+        ++i;
+    }
+    return foundToken;
+}
+
+std::wstring UnescapePlainSnippet(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] == L'\\' && i + 1 < s.size()) {
+            if (s[i + 1] == L'n') {
+                out.push_back(L'\n');
+                i += 2;
+                continue;
+            }
+            if (s[i + 1] == L't') {
+                out.push_back(L'\t');
+                i += 2;
+                continue;
+            }
+            if (s[i + 1] == L'\\') {
+                out.push_back(L'\\');
+                i += 2;
+                continue;
+            }
+        }
+        if (s[i] == L'{' && i + 1 < s.size() && s[i + 1] == L'{') {
+            out.push_back(L'{');
+            i += 2;
+            continue;
+        }
+        if (s[i] == L'}' && i + 1 < s.size() && s[i + 1] == L'}') {
+            out.push_back(L'}');
+            i += 2;
+            continue;
+        }
+        out.push_back(s[i++]);
+    }
+    return out;
+}
+
+} // namespace
+
+std::wstring ClockFormatter::FormatSnippet(
+    const std::wstring& snippet,
+    const SYSTEMTIME& st,
+    const std::wstring& locale) {
+    // 1. {...} タグ記法を含むか確認（{{ / }} はリテラル波括弧としてエスケープ）
+    bool hasBraceTag = false;
+    for (size_t i = 0; i < snippet.size(); ++i) {
+        if (snippet[i] == L'{') {
+            if (i + 1 < snippet.size() && snippet[i + 1] == L'{') {
+                ++i;
+                continue;
+            }
+            if (snippet.find(L'}', i + 1) != std::wstring::npos) {
+                hasBraceTag = true;
+                break;
+            }
+        }
+    }
+
+    if (hasBraceTag) {
+        std::wstring out;
+        out.reserve(snippet.size() * 2);
+        size_t i = 0;
+        while (i < snippet.size()) {
+            if (snippet[i] == L'{' && i + 1 < snippet.size() && snippet[i + 1] == L'{') {
+                out.push_back(L'{');
+                i += 2;
+                continue;
+            }
+            if (snippet[i] == L'}' && i + 1 < snippet.size() && snippet[i + 1] == L'}') {
+                out.push_back(L'}');
+                i += 2;
+                continue;
+            }
+            if (snippet[i] == L'{') {
+                const size_t closePos = snippet.find(L'}', i + 1);
+                if (closePos != std::wstring::npos) {
+                    const std::wstring inner = snippet.substr(i + 1, closePos - (i + 1));
+                    out += Format(inner, st, locale);
+                    i = closePos + 1;
+                    continue;
+                }
+            }
+            if (snippet[i] == L'\\' && i + 1 < snippet.size()) {
+                if (snippet[i + 1] == L'n') {
+                    out.push_back(L'\n');
+                    i += 2;
+                    continue;
+                }
+                if (snippet[i + 1] == L't') {
+                    out.push_back(L'\t');
+                    i += 2;
+                    continue;
+                }
+                if (snippet[i + 1] == L'\\') {
+                    out.push_back(L'\\');
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push_back(snippet[i++]);
+        }
+        return out;
+    }
+
+    // 2. {...} が無く、純粋な日時書式パターン（例: yyyy/mm/dd(ddd) HH:nn:ss）ならそのまま展開
+    if (LooksLikePureDateTimePattern(snippet)) {
+        return Format(snippet, st, locale);
+    }
+
+    // 3. 一般テキスト（URL・英字混在・定型文等）は日時トークンを誤展開せず改行等のみ処理
+    return UnescapePlainSnippet(snippet);
+}
+
+std::wstring ClockFormatter::FormatSnippetNow(
+    const std::wstring& snippet,
+    const std::wstring& locale) {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    return FormatSnippet(snippet, st, locale);
+}
+
 } // namespace uclock

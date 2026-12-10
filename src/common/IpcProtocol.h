@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <cstdint>
 
 namespace uclock::ipc {
 
@@ -35,5 +36,72 @@ constexpr wchar_t kOpenSettingsEventName[] = L"Local\\UClock_OpenSettings_Event_
 
 // 終了＋エクスプローラー再起動要求イベント（Shift 押下中の終了選択等からセット）
 constexpr wchar_t kShutdownRestartExplorerEventName[] = L"Local\\UClock_ShutdownRestartExplorer_Event_v1";
+
+// クイックアクション設定 GUI 表示要求イベント
+constexpr wchar_t kOpenQuickActionEventName[] = L"Local\\UClock_OpenQuickAction_Event_v1";
+
+// タイマー完了通知要求イベント（コアDLL -> ローダー: Windows 通知センターへ送出）
+constexpr wchar_t kTimerFinishedEventName[] = L"Local\\UClock_TimerFinished_Event_v1";
+
+// タイマーキャンセル確認ダイアログ表示要求イベント（コアDLL -> ローダー）
+constexpr wchar_t kConfirmCancelTimerEventName[] = L"Local\\UClock_ConfirmCancelTimer_Event_v1";
+
+// タイマーキャンセル確定通知イベント（ローダー -> コアDLL）
+constexpr wchar_t kCancelTimerEventName[] = L"Local\\UClock_CancelTimer_Event_v1";
+
+// 操作ヒントツールチップ更新イベント（コアDLL -> ローダー）
+constexpr wchar_t kUpdateHintEventName[] = L"Local\\UClock_UpdateHint_Event_v1";
+
+// ショートカットキー実行要求イベント（コアDLL -> ローダー: SendInput を安全に送出）
+constexpr wchar_t kExecuteShortcutEventName[] = L"Local\\UClock_ExecuteShortcut_Event_v1";
+
+// カフェイン・モード（スリープ／画面消灯抑止）状態変更イベント（コアDLL -> ローダー）
+constexpr wchar_t kSetCaffeineStateEventName[] = L"Local\\UClock_SetCaffeineState_Event_v1";
+
+// 画面スポイト（カラーピッカー）開始要求イベント（コアDLL -> ローダー）
+constexpr wchar_t kStartEyedropperEventName[] = L"Local\\UClock_StartEyedropper_Event_v1";
+
+// 画面スポイト中のパレットスロット変更通知イベント（ローダー -> コアDLL）
+constexpr wchar_t kEyedropperSlotChangedEventName[] = L"Local\\UClock_EyedropperSlotChanged_Event_v1";
+
+// 画面スポイト取得完了通知イベント（ローダー -> コアDLL）
+constexpr wchar_t kEyedropperResultEventName[] = L"Local\\UClock_EyedropperResult_Event_v1";
+
+// コアDLL ⇔ ローダー間の軽量状態受け渡し用共有メモリ
+constexpr wchar_t kSharedActionStateMapName[] = L"Local\\UClock_SharedActionState_v6";
+
+struct SharedActionState {
+    int32_t finishedMinutes;
+    int32_t remainingSeconds;
+    int32_t hintAnchorX;
+    int32_t hintAnchorY;
+    int32_t hintPlaceBelow;    // 1=時計の下（上配置タスクバー）, 0=時計の上（下配置）
+    int32_t caffeineEnabled;   // 1=カフェイン有効, 0=解除
+
+    // スポイト開始リクエスト情報（時計領域の例外判定＋全 5 パレット情報）
+    int32_t eyedropperSlotIndex;     // 0..4（初期選択中のパレット番号）
+    int32_t eyedropperAutoCopy;      // 1=取得時に自動コピー, 0=パレット保存のみ
+    int32_t eyedropperLoop;          // 1=末尾から先頭へループ, 0=末尾で停止
+    int32_t eyedropperWheelEnterDir; // +1=上スクロール開始, -1=下スクロール開始, 0=その他
+    int32_t clockRectLeft;
+    int32_t clockRectTop;
+    int32_t clockRectRight;
+    int32_t clockRectBottom;
+    int32_t paletteHasColor[5];      // 各パレットスロットに既存色があるか (0/1)
+    uint32_t paletteRgb[5];          // 各パレットスロットの 0x00RRGGBB
+    wchar_t paletteHex[5][16];       // 各パレットスロットの "#RRGGBB"
+
+    // スポイト実行中のスロット切替同期（ローダー -> コアDLL）
+    int32_t eyedropperActiveSlot;    // 0..4
+
+    // スポイト取得結果情報
+    int32_t eyedropperResultMode;    // 0=キャンセル, 1=新規取得してスロットへ保存, 2=時計クリックで既存パレットをコピー
+    int32_t eyedropperResultSlot;    // 0..4
+    uint32_t pickedColorRgb;         // 0x00RRGGBB（取得色またはコピー色）
+    wchar_t pickedColorHex[16];      // "#RRGGBB"（空ならキャンセル）
+
+    wchar_t hintText[1024];   // 空文字なら非表示（複数行・長文スニペットプレビュー対応）
+    wchar_t shortcutKeys[64]; // 実行するショートカットキー文字列（例: "Win+Tab"）
+};
 
 } // namespace uclock::ipc

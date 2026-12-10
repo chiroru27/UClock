@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(UClock VERSION 1.0.0 LANGUAGES C CXX)
+project(UClock VERSION 1.1.0 LANGUAGES C CXX)
 
 # Windows / MSVC 環境向け設定
 if(NOT WIN32)
@@ -102,6 +102,14 @@ add_executable(UClock WIN32
     src/loader/XamlInjector.cpp
     src/loader/SettingsWindow.h
     src/loader/SettingsWindow.cpp
+    src/loader/QuickActionWindow.h
+    src/loader/QuickActionWindow.cpp
+    src/loader/HintTooltipWindow.h
+    src/loader/HintTooltipWindow.cpp
+    src/loader/ShortcutExecutor.h
+    src/loader/ShortcutExecutor.cpp
+    src/loader/EyedropperTool.h
+    src/loader/EyedropperTool.cpp
     src/loader/ResourceIds.h
     src/loader/UClock.rc
     src/loader/UClock.manifest
@@ -113,6 +121,9 @@ target_link_libraries(UClock PRIVATE
     user32
     gdi32
     comctl32
+    comdlg32
+    uxtheme
+    dwmapi
     shell32
     advapi32
     psapi

@@ -144,6 +144,72 @@ int GetInt(const IniMap& ini, const wchar_t* section, const wchar_t* key, int de
     }
 }
 
+std::wstring NormalizeWheelAction(const std::wstring& value, const wchar_t* fallback) {
+    if (_wcsicmp(value.c_str(), L"None") == 0) return L"None";
+    if (_wcsicmp(value.c_str(), L"Timer") == 0) return L"Timer";
+    if (_wcsicmp(value.c_str(), L"Snippet") == 0) return L"Snippet";
+    if (_wcsicmp(value.c_str(), L"Shortcut") == 0) return L"Shortcut";
+    if (_wcsicmp(value.c_str(), L"Caffeine") == 0) return L"Caffeine";
+    if (_wcsicmp(value.c_str(), L"Eyedropper") == 0) return L"Eyedropper";
+    return fallback;
+}
+
+std::wstring NormalizeDoubleClickAction(const std::wstring& value) {
+    if (_wcsicmp(value.c_str(), L"None") == 0) return L"None";
+    if (_wcsicmp(value.c_str(), L"CopySnippet") == 0) return L"CopySnippet";
+    if (_wcsicmp(value.c_str(), L"StartTimer") == 0) return L"StartTimer";
+    if (_wcsicmp(value.c_str(), L"ExecuteShortcut") == 0) return L"ExecuteShortcut";
+    if (_wcsicmp(value.c_str(), L"ToggleCaffeine") == 0) return L"ToggleCaffeine";
+    if (_wcsicmp(value.c_str(), L"StartEyedropper") == 0) return L"StartEyedropper";
+    return L"CopySnippet";
+}
+
+std::wstring NormalizeAccentColorMode(const std::wstring& value) {
+    if (_wcsicmp(value.c_str(), L"Custom") == 0) return L"Custom";
+    return L"System";
+}
+
+std::wstring NormalizeHexColor(const std::wstring& value) {
+    std::wstring s = Trim(value);
+    if (!s.empty() && s.front() == L'#') {
+        s.erase(s.begin());
+    }
+    if (s.size() != 6) {
+        return L"#0078D4";
+    }
+    for (wchar_t& ch : s) {
+        if (!std::iswxdigit(ch)) {
+            return L"#0078D4";
+        }
+        ch = static_cast<wchar_t>(std::towupper(ch));
+    }
+    return L"#" + s;
+}
+
+std::wstring NormalizeOptionalHexColor(const std::wstring& value) {
+    std::wstring s = Trim(value);
+    if (s.empty()) return {};
+    if (s.front() == L'#') {
+        s.erase(s.begin());
+    }
+    if (s.size() != 6) {
+        return {};
+    }
+    for (wchar_t& ch : s) {
+        if (!std::iswxdigit(ch)) {
+            return {};
+        }
+        ch = static_cast<wchar_t>(std::towupper(ch));
+    }
+    return L"#" + s;
+}
+
+bool HasKey(const IniMap& ini, const wchar_t* section, const wchar_t* key) {
+    auto sit = ini.find(ToLower(section));
+    if (sit == ini.end()) return false;
+    return sit->second.find(ToLower(key)) != sit->second.end();
+}
+
 // UTF-16 -> UTF-8 変換
 std::string WideToUtf8(const std::wstring& wide) {
     if (wide.empty()) return {};
@@ -221,6 +287,68 @@ UClockConfig ConfigManager::Load(const std::wstring& iniPath) {
     cfg.marginBottom = GetDouble(ini, L"Style", L"MarginBottom", cfg.marginBottom);
     cfg.relaxParentClip = (GetInt(ini, L"Style", L"RelaxParentClip", 1) != 0);
 
+    // [QuickAction]
+    cfg.doubleClickAction = NormalizeDoubleClickAction(
+        GetStr(ini, L"QuickAction", L"DoubleClickAction", cfg.doubleClickAction));
+    cfg.timerMinutes = std::clamp(GetInt(ini, L"QuickAction", L"TimerMinutes", cfg.timerMinutes), 1, 180);
+    cfg.wheelUpAction = NormalizeWheelAction(GetStr(ini, L"QuickAction", L"WheelUpAction", L"Timer"), L"Timer");
+    cfg.wheelDownAction = NormalizeWheelAction(GetStr(ini, L"QuickAction", L"WheelDownAction", L"Snippet"), L"Snippet");
+    cfg.wheelStepMinutes = std::clamp(GetInt(ini, L"QuickAction", L"WheelStepMinutes", cfg.wheelStepMinutes), 1, 60);
+    cfg.enableTimerNotification = (GetInt(ini, L"QuickAction", L"EnableTimerNotification", 1) != 0);
+    cfg.confirmTimerCancel = (GetInt(ini, L"QuickAction", L"ConfirmTimerCancel", 0) != 0);
+    cfg.snippetLoop = (GetInt(ini, L"QuickAction", L"SnippetLoop", 0) != 0);
+
+    // 定型テキスト（1〜5パターン）読み込み
+    if (HasKey(ini, L"QuickAction", L"SnippetCount") ||
+        HasKey(ini, L"QuickAction", L"Snippet1Text") ||
+        HasKey(ini, L"QuickAction", L"Snippet1Icon")) {
+        const int count = std::clamp(
+            GetInt(ini, L"QuickAction", L"SnippetCount", 1),
+            kMinSnippetSlots,
+            kMaxSnippetSlots);
+        cfg.snippetSlots.clear();
+        for (int i = 1; i <= count; ++i) {
+            const std::wstring iconKey = L"Snippet" + std::to_wstring(i) + L"Icon";
+            const std::wstring textKey = L"Snippet" + std::to_wstring(i) + L"Text";
+            SnippetSlot slot;
+            const std::wstring rawIcon = GetStr(ini, L"QuickAction", iconKey.c_str(), L"");
+            slot.icon = rawIcon.empty() ? ((i == 1) ? L"\uE823" : L"\uE8C8") : rawIcon;
+            slot.text = GetStr(ini, L"QuickAction", textKey.c_str(), (i == 1) ? L"yyyy/mm/dd(ddd) HH:nn:ss" : L"");
+            cfg.snippetSlots.push_back(std::move(slot));
+        }
+    }
+
+    cfg.shortcutKeys = GetStr(ini, L"QuickAction", L"ShortcutKeys", cfg.shortcutKeys);
+    if (cfg.shortcutKeys.empty()) {
+        cfg.shortcutKeys = L"Win+Tab";
+    }
+    cfg.chargeThreshold = std::clamp(
+        GetInt(ini, L"QuickAction", L"ChargeThreshold", cfg.chargeThreshold),
+        60,
+        2400);
+    cfg.chargePreventRepeat = (GetInt(ini, L"QuickAction", L"ChargePreventRepeat", 1) != 0);
+    cfg.accentColorMode = NormalizeAccentColorMode(
+        GetStr(ini, L"QuickAction", L"AccentColorMode", cfg.accentColorMode));
+    cfg.accentColorHex = NormalizeHexColor(
+        GetStr(ini, L"QuickAction", L"AccentColor", cfg.accentColorHex));
+    cfg.caffeineMaxMinutes = std::clamp(
+        GetInt(ini, L"QuickAction", L"CaffeineMaxMinutes", cfg.caffeineMaxMinutes),
+        0,
+        1440);
+    cfg.eyedropperAutoCopy = (GetInt(ini, L"QuickAction", L"EyedropperAutoCopy", 1) != 0);
+    cfg.eyedropperLoop = (GetInt(ini, L"QuickAction", L"EyedropperLoop", 0) != 0);
+    for (int i = 0; i < kColorPaletteSlots; ++i) {
+        const std::wstring key = L"ColorPalette" + std::to_wstring(i + 1);
+        cfg.colorPalette[static_cast<size_t>(i)] =
+            NormalizeOptionalHexColor(GetStr(ini, L"QuickAction", key.c_str(), L""));
+    }
+
+    cfg.menuShowSnippet = (GetInt(ini, L"QuickAction", L"MenuShowSnippet", 1) != 0);
+    cfg.menuShowTimer = (GetInt(ini, L"QuickAction", L"MenuShowTimer", 1) != 0);
+    cfg.menuShowShortcut = (GetInt(ini, L"QuickAction", L"MenuShowShortcut", 0) != 0);
+    cfg.menuShowCaffeine = (GetInt(ini, L"QuickAction", L"MenuShowCaffeine", 0) != 0);
+    cfg.menuShowEyedropper = (GetInt(ini, L"QuickAction", L"MenuShowEyedropper", 0) != 0);
+
     // [Advanced]
     cfg.targetElementName = GetStr(ini, L"Advanced", L"TargetElementName", L"");
     cfg.enableLog = (GetInt(ini, L"Advanced", L"EnableLog", 0) != 0);
@@ -230,10 +358,21 @@ UClockConfig ConfigManager::Load(const std::wstring& iniPath) {
 }
 
 bool ConfigManager::Save(const std::wstring& iniPath, const UClockConfig& cfg) {
+    const std::wstring normUp = NormalizeWheelAction(cfg.wheelUpAction, L"Timer");
+    const std::wstring normDown = NormalizeWheelAction(cfg.wheelDownAction, L"Snippet");
+
+    std::vector<SnippetSlot> slotsToSave = cfg.snippetSlots;
+    if (slotsToSave.empty()) {
+        slotsToSave.push_back({ L"\uE823", L"yyyy/mm/dd(ddd) HH:nn:ss" });
+    }
+    if (static_cast<int>(slotsToSave.size()) > kMaxSnippetSlots) {
+        slotsToSave.resize(static_cast<size_t>(kMaxSnippetSlots));
+    }
+
     std::wostringstream oss;
     oss << L"; ==============================================================================\r\n"
         << L"; UClock ポータブル設定ファイル (UTF-8)\r\n"
-        << L"; 右クリックメニュー「時計の設定...」または手動編集→「設定を再読み込み」で反映されます。\r\n"
+        << L"; 右クリックメニュー「時計書式の設定...」または手動編集→「設定を再読み込み」で反映されます。\r\n"
         << L"; ==============================================================================\r\n\r\n"
         << L"[Format]\r\n"
         << L"; 表示書式（改行は \\n を使用）\r\n"
@@ -258,6 +397,61 @@ bool ConfigManager::Save(const std::wstring& iniPath, const UClockConfig& cfg) {
         << L"MarginBottom=" << FormatNumber(cfg.marginBottom, false) << L"\r\n"
         << L"; 親コンテナの最大高さ・余白制限を自動緩和する (1=有効 / 0=無効)\r\n"
         << L"RelaxParentClip=" << (cfg.relaxParentClip ? 1 : 0) << L"\r\n\r\n"
+        << L"[QuickAction]\r\n"
+        << L"; ダブルクリック時の動作 (None / CopySnippet / StartTimer / ExecuteShortcut / ToggleCaffeine / StartEyedropper)\r\n"
+        << L"DoubleClickAction=" << NormalizeDoubleClickAction(cfg.doubleClickAction) << L"\r\n"
+        << L"; 上／下スクロール時の割り当て (None / Timer / Snippet / Shortcut / Caffeine / Eyedropper)\r\n"
+        << L"WheelUpAction=" << normUp << L"\r\n"
+        << L"WheelDownAction=" << normDown << L"\r\n"
+        << L"; タイマー既定時間（分: 1〜180）\r\n"
+        << L"TimerMinutes=" << std::clamp(cfg.timerMinutes, 1, 180) << L"\r\n"
+        << L"; ホイール 1 目盛りあたりの時間増減（分: 1〜60）\r\n"
+        << L"WheelStepMinutes=" << std::clamp(cfg.wheelStepMinutes, 1, 60) << L"\r\n"
+        << L"; タイマー終了時に Windows 通知センターへ通知する (1=有効 / 0=無効)\r\n"
+        << L"EnableTimerNotification=" << (cfg.enableTimerNotification ? 1 : 0) << L"\r\n"
+        << L"; タイマー停止時に確認ダイアログを表示する (1=有効 / 0=無効)\r\n"
+        << L"ConfirmTimerCancel=" << (cfg.confirmTimerCancel ? 1 : 0) << L"\r\n"
+        << L"; 定型テキストの末尾から先頭へループする (1=ループ / 0=末尾で停止)\r\n"
+        << L"SnippetLoop=" << (cfg.snippetLoop ? 1 : 0) << L"\r\n"
+        << L"; 定型テキスト件数（1〜5）および各アイコン・本文（改行は \\n）\r\n"
+        << L"SnippetCount=" << slotsToSave.size() << L"\r\n";
+
+    for (size_t i = 0; i < slotsToSave.size(); ++i) {
+        const size_t num = i + 1;
+        const std::wstring icon = slotsToSave[i].icon.empty() ? ((num == 1) ? L"\uE823" : L"\uE8C8") : slotsToSave[i].icon;
+        oss << L"Snippet" << num << L"Icon=" << icon << L"\r\n"
+            << L"Snippet" << num << L"Text=" << slotsToSave[i].text << L"\r\n";
+    }
+
+    oss << L"; ショートカットキー割り当て（例: Win+Tab, Win+Shift+S）\r\n"
+        << L"ShortcutKeys=" << (cfg.shortcutKeys.empty() ? L"Win+Tab" : cfg.shortcutKeys) << L"\r\n"
+        << L"; チャージしきい値（delta累積値: 60〜2400、既定480=4ノッチ相当、ショートカット・カフェイン共通）\r\n"
+        << L"ChargeThreshold=" << std::clamp(cfg.chargeThreshold, 60, 2400) << L"\r\n"
+        << L"; チャージ発火後にカーソルを外すまで連続発動を防止する (1=有効 / 0=無効)\r\n"
+        << L"ChargePreventRepeat=" << (cfg.chargePreventRepeat ? 1 : 0) << L"\r\n"
+        << L"; アクセントカラー設定 (System=Windows標準 / Custom=カスタム色)\r\n"
+        << L"AccentColorMode=" << NormalizeAccentColorMode(cfg.accentColorMode) << L"\r\n"
+        << L"; カスタムアクセントカラー (#RRGGBB)\r\n"
+        << L"AccentColor=" << NormalizeHexColor(cfg.accentColorHex) << L"\r\n"
+        << L"; カフェイン（スリープ抑止）最大有効時間（分: 0=無制限, 30〜300、既定60=1時間）\r\n"
+        << L"CaffeineMaxMinutes=" << std::clamp(cfg.caffeineMaxMinutes, 0, 1440) << L"\r\n"
+        << L"; スポイトで色を取得したときに自動でクリップボードへコピーする (1=有効 / 0=無効)\r\n"
+        << L"EyedropperAutoCopy=" << (cfg.eyedropperAutoCopy ? 1 : 0) << L"\r\n"
+        << L"; スポイトのパレット末尾から先頭へループする (1=ループ / 0=末尾で停止)\r\n"
+        << L"EyedropperLoop=" << (cfg.eyedropperLoop ? 1 : 0) << L"\r\n"
+        << L"; スポイトのカラーパレット（5色: #RRGGBB または空欄）\r\n";
+
+    for (int i = 0; i < kColorPaletteSlots; ++i) {
+        const std::wstring normHex = NormalizeOptionalHexColor(cfg.colorPalette[static_cast<size_t>(i)]);
+        oss << L"ColorPalette" << (i + 1) << L"=" << normHex << L"\r\n";
+    }
+
+    oss << L"; コンテキストメニューへの各機能表示 (1=表示 / 0=非表示)\r\n"
+        << L"MenuShowSnippet=" << (cfg.menuShowSnippet ? 1 : 0) << L"\r\n"
+        << L"MenuShowTimer=" << (cfg.menuShowTimer ? 1 : 0) << L"\r\n"
+        << L"MenuShowShortcut=" << (cfg.menuShowShortcut ? 1 : 0) << L"\r\n"
+        << L"MenuShowCaffeine=" << (cfg.menuShowCaffeine ? 1 : 0) << L"\r\n"
+        << L"MenuShowEyedropper=" << (cfg.menuShowEyedropper ? 1 : 0) << L"\r\n\r\n"
         << L"[Advanced]\r\n"
         << L"; 特定の XAML 要素名を手動指定する場合に設定（通常は空欄）\r\n"
         << L"TargetElementName=" << cfg.targetElementName << L"\r\n"

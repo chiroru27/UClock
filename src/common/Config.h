@@ -1,9 +1,21 @@
 #pragma once
 
+#include <array>
 #include <string>
+#include <vector>
 #include <windows.h>
 
 namespace uclock {
+
+// 定型テキスト（スニペット）スロット 1 件分の定義
+struct SnippetSlot {
+    std::wstring icon; // 表示アイコン（絵文字または 1〜2 文字）
+    std::wstring text; // 定型文または日時フォーマット（改行は \n）
+};
+
+constexpr int kMinSnippetSlots = 1;
+constexpr int kMaxSnippetSlots = 5;
+constexpr int kColorPaletteSlots = 5;
 
 // ポータブル設定ファイル (uclock.ini) の設定値構造体
 struct UClockConfig {
@@ -22,6 +34,37 @@ struct UClockConfig {
     double marginRight = 0.0;
     double marginBottom = 0.0;
     bool relaxParentClip = true;
+
+    // [QuickAction]
+    // DoubleClickAction: None / CopySnippet / StartTimer / ExecuteShortcut / ToggleCaffeine / StartEyedropper
+    std::wstring doubleClickAction = L"CopySnippet";
+    int timerMinutes = 25;
+    // WheelUpAction / WheelDownAction: None / Timer / Snippet / Shortcut / Caffeine / Eyedropper
+    std::wstring wheelUpAction = L"Timer";
+    std::wstring wheelDownAction = L"Snippet";
+    int wheelStepMinutes = 1;
+    bool enableTimerNotification = true;
+    bool confirmTimerCancel = false;
+    bool snippetLoop = false; // 末尾から先頭へループするか（既定: false = 末尾で停止）
+    std::vector<SnippetSlot> snippetSlots = {
+        { L"\uE823", L"yyyy/mm/dd(ddd) HH:nn:ss" }
+    };
+    std::wstring shortcutKeys = L"Win+Tab";
+    int chargeThreshold = 480;         // 4 ノッチ相当 (120 * 4、ショートカット・カフェイン共通)
+    bool chargePreventRepeat = true;   // チャージ発火後、カーソルを外すまで連続発動を防止する
+    std::wstring accentColorMode = L"System"; // System / Custom
+    std::wstring accentColorHex = L"#0078D4"; // #RRGGBB 形式
+    int caffeineMaxMinutes = 60; // 0=無制限(∞), 30, 60(既定1時間), 120, 180, 240, 300
+    bool eyedropperAutoCopy = true; // スポイト取得時に自動でクリップボードへコピー
+    bool eyedropperLoop = false;    // スポイトのパレット末尾から先頭へループする（既定: false = 末尾で停止）
+    std::array<std::wstring, kColorPaletteSlots> colorPalette{}; // カラーパレット 5 色 (#RRGGBB または空)
+
+    // コンテキストメニュー表示設定（チェック ON の機能のみ表示）
+    bool menuShowSnippet = true;
+    bool menuShowTimer = true;
+    bool menuShowShortcut = false;
+    bool menuShowCaffeine = false;
+    bool menuShowEyedropper = false;
 
     // [Advanced]
     std::wstring targetElementName;

@@ -232,16 +232,22 @@ void UClockTapSite::WorkerThreadMain() {
 void UClockTapSite::IpcMonitorLoop() {
     HANDLE hShutdown = CreateEventW(nullptr, TRUE, FALSE, ipc::kShutdownEventName);
     HANDLE hReload = CreateEventW(nullptr, FALSE, FALSE, ipc::kReloadConfigEventName);
+    HANDLE hCancelTimer = CreateEventW(nullptr, FALSE, FALSE, ipc::kCancelTimerEventName);
+    HANDLE hEyedropperSlotChanged = CreateEventW(nullptr, FALSE, FALSE, ipc::kEyedropperSlotChangedEventName);
+    HANDLE hEyedropperResult = CreateEventW(nullptr, FALSE, FALSE, ipc::kEyedropperResultEventName);
 
-    if (!hShutdown || !hReload) {
+    if (!hShutdown || !hReload || !hCancelTimer || !hEyedropperSlotChanged || !hEyedropperResult) {
+        if (hEyedropperResult) CloseHandle(hEyedropperResult);
+        if (hEyedropperSlotChanged) CloseHandle(hEyedropperSlotChanged);
+        if (hCancelTimer) CloseHandle(hCancelTimer);
         if (hShutdown) CloseHandle(hShutdown);
         if (hReload) CloseHandle(hReload);
         return;
     }
 
-    HANDLE handles[2] = { hShutdown, hReload };
+    HANDLE handles[5] = { hShutdown, hReload, hCancelTimer, hEyedropperSlotChanged, hEyedropperResult };
     while (!m_stopMonitor.load()) {
-        const DWORD res = WaitForMultipleObjects(2, handles, FALSE, 500);
+        const DWORD res = WaitForMultipleObjects(5, handles, FALSE, 500);
         if (res == WAIT_OBJECT_0) {
             Logger::Info(L"終了イベントを受信しました。時計を標準状態へ復元します。");
             ShutdownAndRestore();
@@ -256,9 +262,68 @@ void UClockTapSite::IpcMonitorLoop() {
             if (controller) {
                 controller->RequestReloadConfig();
             }
+        } else if (res == WAIT_OBJECT_0 + 2) {
+            Logger::Info(L"タイマーキャンセル確定イベントを受信しました。");
+            std::shared_ptr<ClockVisualController> controller;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                controller = m_controller;
+            }
+            if (controller) {
+                controller->RequestCancelTimer();
+            }
+        } else if (res == WAIT_OBJECT_0 + 3) {
+            int activeSlot = 0;
+            HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, ipc::kSharedActionStateMapName);
+            if (hMap) {
+                const void* view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(ipc::SharedActionState));
+                if (view) {
+                    const auto* st = reinterpret_cast<const ipc::SharedActionState*>(view);
+                    activeSlot = st->eyedropperActiveSlot;
+                    UnmapViewOfFile(view);
+                }
+                CloseHandle(hMap);
+            }
+            std::shared_ptr<ClockVisualController> controller;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                controller = m_controller;
+            }
+            if (controller) {
+                controller->NotifyEyedropperSlotChanged(activeSlot);
+            }
+        } else if (res == WAIT_OBJECT_0 + 4) {
+            int resultMode = 0;
+            int resultSlot = 0;
+            uint32_t rgb24 = 0;
+            std::wstring hexText;
+            HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, ipc::kSharedActionStateMapName);
+            if (hMap) {
+                const void* view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(ipc::SharedActionState));
+                if (view) {
+                    const auto* st = reinterpret_cast<const ipc::SharedActionState*>(view);
+                    resultMode = st->eyedropperResultMode;
+                    resultSlot = st->eyedropperResultSlot;
+                    rgb24 = st->pickedColorRgb;
+                    hexText = st->pickedColorHex;
+                    UnmapViewOfFile(view);
+                }
+                CloseHandle(hMap);
+            }
+            std::shared_ptr<ClockVisualController> controller;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                controller = m_controller;
+            }
+            if (controller) {
+                controller->NotifyEyedropperResult(resultMode, resultSlot, rgb24, hexText);
+            }
         }
     }
 
+    CloseHandle(hEyedropperResult);
+    CloseHandle(hEyedropperSlotChanged);
+    CloseHandle(hCancelTimer);
     CloseHandle(hReload);
     CloseHandle(hShutdown);
 }
