@@ -1,4 +1,5 @@
 #include "loader/QuickActionWindow.h"
+#include "loader/ChargeCalibratorDialog.h"
 #include "loader/ResourceIds.h"
 #include "loader/ShortcutExecutor.h"
 #include "common/ClockFormatter.h"
@@ -7,8 +8,7 @@
 
 #include <commctrl.h>
 #include <commdlg.h>
-#include <uxtheme.h>
-#include <vssym32.h>
+#include <dwmapi.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -25,16 +25,49 @@ namespace uclock::loader {
 
 namespace {
 
-constexpr wchar_t kQuickActionWndClass[] = L"UClock_QuickActionWindow_v5";
-constexpr wchar_t kCalibratorWndClass[] = L"UClock_ChargeCalibratorDialog_v1";
+constexpr wchar_t kQuickActionWndClass[] = L"UClock_QuickActionWindow_v6";
+constexpr wchar_t kNavSidebarWndClass[] = L"UClock_QuickActionNavSidebar_v1";
+constexpr wchar_t kPaneFadeOverlayWndClass[] = L"UClock_QuickActionPaneFade_v1";
 constexpr UINT_PTR kSnippetPreviewTimerId = 1;
 constexpr UINT kSnippetPreviewTimerMs = 500;
 constexpr UINT_PTR kPaletteCopyFeedbackTimerId = 2;
 constexpr UINT kMsgReloadPalette = WM_APP + 20;
+constexpr UINT kMsgNavSelectionChanged = WM_APP + 21;
+constexpr UINT kMsgPaneFinishTransition = WM_APP + 22;
 constexpr int kTabCount = 6;
 
+// マイクロ秒精度で現在の経過ミリ秒を取得する（周波数は初回のみ取得して再利用）
+double NowMs() {
+    static const double kFreqInvMs = []() {
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            return 1000.0 / static_cast<double>(freq.QuadPart);
+        }
+        return 0.0;
+    }();
+    LARGE_INTEGER now{};
+    if (kFreqInvMs > 0.0 && QueryPerformanceCounter(&now)) {
+        return static_cast<double>(now.QuadPart) * kFreqInvMs;
+    }
+    return static_cast<double>(GetTickCount64());
+}
+
 // コントロール ID
-constexpr int kIdTabControl = 3000;
+constexpr int kIdNavList = 3000;
+
+struct NavItem {
+    const wchar_t* glyph;
+    const wchar_t* label;
+};
+
+constexpr NavItem kNavItems[kTabCount] = {
+    { L"\uE713", L"全般" },
+    { L"\uE916", L"タイマー" },
+    { L"\uE8C8", L"定型テキスト" },
+    { L"\uE945", L"ショートカット" },
+    { L"\uEC32", L"カフェイン" },
+    { L"\uEF3C", L"スポイト" },
+};
 
 // タブ 0: 全般
 constexpr int kIdWheelUpCombo = 3001;
@@ -86,12 +119,6 @@ constexpr int kIdEyedropperLoopCheck = 3543;
 constexpr int kIdResetBtn = 3601;
 constexpr int kIdApplyBtn = 3602;
 constexpr int kIdCopyrightText = 3603;
-
-// 計測ダイアログ用 ID
-constexpr int kIdCalPreviewBox = 3701;
-constexpr int kIdCalResetBtn = 3702;
-constexpr int kIdCalOkBtn = 3703;
-constexpr int kIdCalCancelBtn = 3704;
 
 struct ActionOption {
     const wchar_t* id;
@@ -284,42 +311,6 @@ COLORREF GetWindowsAccentColorRef() {
     return RGB(0, 120, 212);
 }
 
-COLORREF QueryTabBodyColor(HWND tabCtrl) {
-    // Windows 11 の TABP_BODY はビットマップ描画のため TMT_FILLCOLOR がダミーの青を返す。
-    // 小さなメモリビットマップへ実際に DrawThemeBackground して中央ピクセル色を取得する。
-    COLORREF result = RGB(249, 249, 249);
-    if (tabCtrl) {
-        HTHEME hTheme = OpenThemeData(tabCtrl, L"TAB");
-        if (hTheme) {
-            HDC screenDc = GetDC(nullptr);
-            if (screenDc) {
-                HDC memDc = CreateCompatibleDC(screenDc);
-                HBITMAP memBmp = CreateCompatibleBitmap(screenDc, 16, 16);
-                if (memDc && memBmp) {
-                    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
-                    RECT rc{ 0, 0, 16, 16 };
-                    HBRUSH initBr = CreateSolidBrush(result);
-                    FillRect(memDc, &rc, initBr);
-                    DeleteObject(initBr);
-
-                    if (SUCCEEDED(DrawThemeBackground(hTheme, memDc, TABP_BODY, 0, &rc, nullptr))) {
-                        const COLORREF sampled = GetPixel(memDc, 8, 8);
-                        if (sampled != CLR_INVALID) {
-                            result = sampled;
-                        }
-                    }
-                    SelectObject(memDc, oldBmp);
-                }
-                if (memBmp) DeleteObject(memBmp);
-                if (memDc) DeleteDC(memDc);
-                ReleaseDC(nullptr, screenDc);
-            }
-            CloseThemeData(hTheme);
-        }
-    }
-    return result;
-}
-
 int FindIconPresetIndex(const std::wstring& glyph) {
     for (size_t i = 0; i < std::size(kFluentIconPresets); ++i) {
         if (glyph == kFluentIconPresets[i].glyph) {
@@ -359,330 +350,27 @@ HWND CreateChild(
 }
 
 // ==============================================================================
-// スクロール量（チャージしきい値）を実際に回して直感計測するミニダイアログ
+// 左サイドバー＋右ペイン クイックアクション設定ウィンドウ本体
 // ==============================================================================
-struct CalibratorState {
-    HINSTANCE hInstance = nullptr;
-    UINT dpi = 96;
-    HFONT uiFont = nullptr;
-    HFONT helpFont = nullptr;
-    HFONT boldFont = nullptr;
-    HBRUSH previewBgBrush = nullptr;
-    COLORREF accentColor = RGB(0, 145, 234);
-    int signedDelta = 0; // -2400..+2400（中央0原点：上回転で+右、下回転で-左）
-    bool accepted = false;
-    bool finished = false;
-
-    int Scale(int px) const {
-        return MulDiv(px, static_cast<int>(dpi), 96);
-    }
-
-    ~CalibratorState() {
-        if (uiFont) DeleteObject(uiFont);
-        if (helpFont) DeleteObject(helpFont);
-        if (boldFont) DeleteObject(boldFont);
-        if (previewBgBrush) DeleteObject(previewBgBrush);
-    }
+struct NavSidebarState {
+    int selectedIdx = 0;
+    int hoverIdx = -1;
+    bool trackingMouse = false;
+    bool animating = false;
+    bool indicatorInitialized = false;
+    double curTop = 0.0;
+    double curBottom = 0.0;
+    double startTop = 0.0;
+    double startBottom = 0.0;
+    double targetTop = 0.0;
+    double targetBottom = 0.0;
+    double animStartMs = 0.0;
+    double animDurationMs = 360.0;
+    HBITMAP backBmp = nullptr;
+    int backW = 0;
+    int backH = 0;
 };
 
-void UpdateCalibratorOkButton(HWND hwnd, const CalibratorState& st) {
-    HWND okBtn = GetDlgItem(hwnd, kIdCalOkBtn);
-    if (okBtn) {
-        EnableWindow(okBtn, std::abs(st.signedDelta) >= 60 ? TRUE : FALSE);
-    }
-}
-
-LRESULT CALLBACK CalibratorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    auto* st = reinterpret_cast<CalibratorState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-
-    switch (msg) {
-    case WM_CREATE: {
-        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
-        st = reinterpret_cast<CalibratorState*>(cs->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
-
-        st->dpi = GetDpiForWindow(hwnd);
-        if (st->dpi == 0) st->dpi = 96;
-        auto S = [&](int px) { return st->Scale(px); };
-
-        NONCLIENTMETRICSW ncm{};
-        ncm.cbSize = sizeof(ncm);
-        if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
-            ncm.lfMessageFont.lfHeight = -MulDiv(9, static_cast<int>(st->dpi), 72);
-            st->uiFont = CreateFontIndirectW(&ncm.lfMessageFont);
-            LOGFONTW helpLf = ncm.lfMessageFont;
-            helpLf.lfHeight = -MulDiv(8, static_cast<int>(st->dpi), 72);
-            st->helpFont = CreateFontIndirectW(&helpLf);
-            LOGFONTW boldLf = ncm.lfMessageFont;
-            boldLf.lfHeight = -MulDiv(11, static_cast<int>(st->dpi), 72);
-            boldLf.lfWeight = FW_SEMIBOLD;
-            st->boldFont = CreateFontIndirectW(&boldLf);
-        } else {
-            st->uiFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-            st->helpFont = st->uiFont;
-            st->boldFont = st->uiFont;
-        }
-        st->previewBgBrush = CreateSolidBrush(RGB(32, 32, 32));
-
-        const int margin = S(14);
-        const int contentW = S(372);
-        int y = S(12);
-
-        CreateChild(
-            hwnd, st->hInstance, L"STATIC",
-            L"このウィンドウ上でホイールまたはタッチパッドを上下どちらかに回して、\r\nちょうど良いチャージ量を決めてください（中央 0 から左右へ伸びます）。",
-            SS_LEFT, 0, margin, y, contentW, S(34), 0, st->uiFont);
-        y += S(40);
-
-        CreateChild(
-            hwnd, st->hInstance, L"STATIC", L"",
-            SS_OWNERDRAW, WS_EX_STATICEDGE,
-            margin, y, contentW, S(104), kIdCalPreviewBox, st->uiFont);
-        y += S(116);
-
-        const int btnH = S(30);
-        const int btnW = S(106);
-        CreateChild(
-            hwnd, st->hInstance, L"BUTTON", L"リセット (0)",
-            BS_PUSHBUTTON | WS_TABSTOP, 0,
-            margin, y, S(96), btnH, kIdCalResetBtn, st->uiFont);
-        CreateChild(
-            hwnd, st->hInstance, L"BUTTON", L"この量に決定",
-            BS_DEFPUSHBUTTON | WS_TABSTOP, 0,
-            margin + contentW - btnW * 2 - S(8), y, btnW, btnH, kIdCalOkBtn, st->uiFont);
-        CreateChild(
-            hwnd, st->hInstance, L"BUTTON", L"キャンセル",
-            BS_PUSHBUTTON | WS_TABSTOP, 0,
-            margin + contentW - btnW, y, btnW, btnH, kIdCalCancelBtn, st->uiFont);
-
-        UpdateCalibratorOkButton(hwnd, *st);
-        return 0;
-    }
-
-    case WM_MOUSEWHEEL: {
-        if (st) {
-            const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            if (delta != 0) {
-                st->signedDelta = std::clamp(st->signedDelta + delta, -2400, 2400);
-                UpdateCalibratorOkButton(hwnd, *st);
-                HWND preview = GetDlgItem(hwnd, kIdCalPreviewBox);
-                if (preview) {
-                    InvalidateRect(preview, nullptr, FALSE);
-                }
-            }
-        }
-        return 0;
-    }
-
-    case WM_DRAWITEM: {
-        auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
-        if (st && dis && dis->CtlID == kIdCalPreviewBox) {
-            const int w = dis->rcItem.right - dis->rcItem.left;
-            const int h = dis->rcItem.bottom - dis->rcItem.top;
-            if (w > 0 && h > 0) {
-                HDC memDc = CreateCompatibleDC(dis->hDC);
-                HBITMAP memBmp = CreateCompatibleBitmap(dis->hDC, w, h);
-                if (memDc && memBmp) {
-                    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
-                    RECT localRc{ 0, 0, w, h };
-                    FillRect(memDc, &localRc, st->previewBgBrush);
-
-                    const int absDelta = std::abs(st->signedDelta);
-                    const double ratio = std::clamp(static_cast<double>(absDelta) / 2400.0, 0.0, 1.0);
-                    const int leftBoxW = st->Scale(92);
-
-                    const int minFontPx = st->Scale(16);
-                    const int maxFontPx = st->Scale(48);
-                    const int iconPx = minFontPx + static_cast<int>(std::round((maxFontPx - minFontPx) * ratio));
-                    HFONT iconFont = CreateFontW(
-                        -iconPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe Fluent Icons");
-                    HGDIOBJ oldF = SelectObject(memDc, iconFont ? iconFont : st->boldFont);
-                    SetBkMode(memDc, TRANSPARENT);
-                    SetTextColor(memDc, (absDelta >= 60) ? st->accentColor : RGB(150, 150, 150));
-                    RECT iconRc{ st->Scale(8), 0, leftBoxW, h };
-                    const wchar_t* glyph = L"\uE945"; // LightningBolt（ショートカットアイコンと統一）
-                    DrawTextW(memDc, glyph, -1, &iconRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                    SelectObject(memDc, oldF);
-                    if (iconFont) DeleteObject(iconFont);
-
-                    const int rightX = leftBoxW + st->Scale(8);
-                    const int rightW = w - rightX - st->Scale(14);
-
-                    wchar_t numBuf[96]{};
-                    const double notches = static_cast<double>(absDelta) / 120.0;
-                    const wchar_t* dirMark = (st->signedDelta > 0) ? L" \u2191" : ((st->signedDelta < 0) ? L" \u2193" : L"");
-                    swprintf_s(numBuf, L"チャージ量: %d  (約 %.1f ノッチ%s)", absDelta, notches, dirMark);
-                    HGDIOBJ oldB = SelectObject(memDc, st->boldFont);
-                    SetTextColor(memDc, RGB(245, 245, 245));
-                    RECT numRc{ rightX, st->Scale(16), rightX + rightW, st->Scale(44) };
-                    DrawTextW(memDc, numBuf, -1, &numRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                    SelectObject(memDc, oldB);
-
-                    const int barTop = st->Scale(50);
-                    const int barBottom = st->Scale(66);
-                    RECT barBg{ rightX, barTop, rightX + rightW, barBottom };
-                    HBRUSH trackBr = CreateSolidBrush(RGB(68, 68, 68));
-                    FillRect(memDc, &barBg, trackBr);
-                    DeleteObject(trackBr);
-
-                    const int centerX = rightX + rightW / 2;
-                    const int halfW = rightW / 2;
-                    const int fillSpan = static_cast<int>(std::round(halfW * ratio));
-                    if (fillSpan > 0) {
-                        RECT barFill = (st->signedDelta > 0)
-                            ? RECT{ centerX, barTop, centerX + fillSpan, barBottom }
-                            : RECT{ centerX - fillSpan, barTop, centerX, barBottom };
-                        HBRUSH fillBr = CreateSolidBrush((absDelta >= 60) ? st->accentColor : RGB(180, 90, 90));
-                        FillRect(memDc, &barFill, fillBr);
-                        DeleteObject(fillBr);
-                    }
-
-                    RECT zeroTick{ centerX - 1, barTop - st->Scale(2), centerX + 1, barBottom + st->Scale(2) };
-                    HBRUSH tickBr = CreateSolidBrush(RGB(220, 220, 220));
-                    FillRect(memDc, &zeroTick, tickBr);
-                    DeleteObject(tickBr);
-
-                    HGDIOBJ oldH = SelectObject(memDc, st->helpFont);
-                    SetTextColor(memDc, RGB(185, 185, 185));
-                    RECT noteRc{ rightX, st->Scale(72), rightX + rightW, st->Scale(94) };
-                    const wchar_t* note = (absDelta < 60)
-                        ? L"※ 上下どちらかに 60 以上回すと決定できます。"
-                        : L"※ 推奨目安: 360〜600（3〜5ノッチ相当）";
-                    DrawTextW(memDc, note, -1, &noteRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                    SelectObject(memDc, oldH);
-
-                    BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, w, h, memDc, 0, 0, SRCCOPY);
-                    SelectObject(memDc, oldBmp);
-                }
-                if (memBmp) DeleteObject(memBmp);
-                if (memDc) DeleteDC(memDc);
-            }
-            return TRUE;
-        }
-        break;
-    }
-
-    case WM_COMMAND: {
-        if (!st) break;
-        const int id = LOWORD(wParam);
-        const int code = HIWORD(wParam);
-        if (code == BN_CLICKED) {
-            if (id == kIdCalResetBtn) {
-                st->signedDelta = 0;
-                UpdateCalibratorOkButton(hwnd, *st);
-                InvalidateRect(GetDlgItem(hwnd, kIdCalPreviewBox), nullptr, FALSE);
-                return 0;
-            }
-            if (id == kIdCalOkBtn) {
-                const int absDelta = std::abs(st->signedDelta);
-                if (absDelta >= 60) {
-                    st->signedDelta = std::clamp(absDelta, 60, 2400);
-                    st->accepted = true;
-                    st->finished = true;
-                    DestroyWindow(hwnd);
-                }
-                return 0;
-            }
-            if (id == kIdCalCancelBtn || id == IDCANCEL) {
-                st->accepted = false;
-                st->finished = true;
-                DestroyWindow(hwnd);
-                return 0;
-            }
-        }
-        break;
-    }
-
-    case WM_CLOSE:
-        if (st) {
-            st->accepted = false;
-            st->finished = true;
-        }
-        DestroyWindow(hwnd);
-        return 0;
-
-    default:
-        break;
-    }
-
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
-bool ShowChargeCalibratorDialog(HWND parentHwnd, HINSTANCE hInstance, COLORREF accentColor, int& outDelta) {
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = CalibratorWndProc;
-    wc.hInstance = hInstance;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
-    wc.lpszClassName = kCalibratorWndClass;
-    RegisterClassExW(&wc);
-
-    CalibratorState st;
-    st.hInstance = hInstance;
-    st.accentColor = accentColor;
-    st.signedDelta = 0;
-
-    const UINT dpi = GetDpiForWindow(parentHwnd);
-    const UINT effDpi = (dpi > 0) ? dpi : 96;
-    RECT rc{ 0, 0, MulDiv(400, static_cast<int>(effDpi), 96), MulDiv(208, static_cast<int>(effDpi), 96) };
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    const DWORD exStyle = WS_EX_DLGMODALFRAME;
-    AdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, effDpi);
-
-    const int winW = rc.right - rc.left;
-    const int winH = rc.bottom - rc.top;
-    RECT parentRc{};
-    GetWindowRect(parentHwnd, &parentRc);
-    const int posX = parentRc.left + ((parentRc.right - parentRc.left) - winW) / 2;
-    const int posY = parentRc.top + ((parentRc.bottom - parentRc.top) - winH) / 2;
-
-    HWND dlg = CreateWindowExW(
-        exStyle,
-        kCalibratorWndClass,
-        L"チャージ量のスクロール計測",
-        style,
-        posX, posY, winW, winH,
-        parentHwnd,
-        nullptr,
-        hInstance,
-        &st);
-    if (!dlg) {
-        return false;
-    }
-
-    EnableWindow(parentHwnd, FALSE);
-    ShowWindow(dlg, SW_SHOWNORMAL);
-    UpdateWindow(dlg);
-    SetForegroundWindow(dlg);
-
-    MSG msg{};
-    while (!st.finished && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == WM_MOUSEWHEEL) {
-            SendMessageW(dlg, WM_MOUSEWHEEL, msg.wParam, msg.lParam);
-            continue;
-        }
-        if (!IsDialogMessageW(dlg, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-
-    EnableWindow(parentHwnd, TRUE);
-    SetForegroundWindow(parentHwnd);
-
-    if (st.accepted) {
-        outDelta = std::clamp(std::abs(st.signedDelta), 60, 2400);
-        return true;
-    }
-    return false;
-}
-
-// ==============================================================================
-// 6 タブ完全独立 クイックアクション設定ウィンドウ本体
-// ==============================================================================
 struct QuickActionState {
     HINSTANCE hInstance = nullptr;
     std::wstring iniPath;
@@ -692,10 +380,28 @@ struct QuickActionState {
     UINT dpi = 96;
     HFONT uiFont = nullptr;
     HFONT helpFont = nullptr;
+    bool ownsUiFonts = false;
     HFONT fluentIconFont = nullptr;
     HBRUSH previewBgBrush = nullptr;
-    COLORREF tabPageBgColor = RGB(249, 249, 249);
+    COLORREF tabPageBgColor = RGB(250, 250, 250);
     HBRUSH tabPageBgBrush = nullptr;
+    RECT contentPaneRect{};
+    HWND paneFadeHwnd = nullptr;
+    HBITMAP paneSnapBmp = nullptr;
+    int paneSnapW = 0;
+    int paneSnapH = 0;
+    HBITMAP paneBackBmp = nullptr;
+    int paneBackW = 0;
+    int paneBackH = 0;
+    BYTE paneFadeAlpha = 0;
+    int paneSlideOffsetY = 0;
+    bool paneFading = false;
+    double paneFadeStartMs = 0.0;
+    NavSidebarState nav;
+
+    bool IsAnimating() const {
+        return nav.animating || paneFading;
+    }
 
     int activeTab = 0;
     std::array<std::vector<HWND>, kTabCount> tabControls;
@@ -716,6 +422,7 @@ struct QuickActionState {
     int copiedPaletteFeedbackIdx = -1;
 
     // アクセントカラー状態
+    COLORREF cachedSystemAccent = RGB(0, 120, 212);
     COLORREF customAccentColor = RGB(0, 120, 212);
     COLORREF customPalette[16] = {
         RGB(0, 120, 212), RGB(0, 153, 188), RGB(0, 178, 148), RGB(16, 124, 16),
@@ -727,7 +434,7 @@ struct QuickActionState {
     bool suppressChangeEvents = false;
 
     int Scale(int px) const {
-        return MulDiv(px, static_cast<int>(dpi), 96);
+        return MulDiv(px, static_cast<int>(dpi) * 115, 96 * 100);
     }
 
     bool IsCustomAccentSelected(HWND hwnd) const {
@@ -737,17 +444,395 @@ struct QuickActionState {
     }
 
     COLORREF GetEffectivePreviewAccent(HWND hwnd) const {
-        return IsCustomAccentSelected(hwnd) ? customAccentColor : GetWindowsAccentColorRef();
+        return IsCustomAccentSelected(hwnd) ? customAccentColor : cachedSystemAccent;
     }
 
     ~QuickActionState() {
-        if (uiFont) DeleteObject(uiFont);
-        if (helpFont) DeleteObject(helpFont);
+        if (ownsUiFonts) {
+            if (uiFont) DeleteObject(uiFont);
+            if (helpFont) DeleteObject(helpFont);
+        }
         if (fluentIconFont) DeleteObject(fluentIconFont);
         if (previewBgBrush) DeleteObject(previewBgBrush);
         if (tabPageBgBrush) DeleteObject(tabPageBgBrush);
+        if (paneSnapBmp) DeleteObject(paneSnapBmp);
+        if (paneBackBmp) DeleteObject(paneBackBmp);
+        if (nav.backBmp) DeleteObject(nav.backBmp);
     }
 };
+
+void NavSidebarSetSelection(HWND navHwnd, QuickActionState& state, int newIdx, bool animate) {
+    newIdx = std::clamp(newIdx, 0, kTabCount - 1);
+    const int itemH = state.Scale(36);
+    const int barInset = state.Scale(10);
+    const double newTop = static_cast<double>(newIdx * itemH + barInset);
+    const double newBottom = static_cast<double>((newIdx + 1) * itemH - barInset);
+
+    if (!state.nav.indicatorInitialized || !animate || newIdx == state.nav.selectedIdx) {
+        state.nav.selectedIdx = newIdx;
+        state.nav.curTop = state.nav.startTop = state.nav.targetTop = newTop;
+        state.nav.curBottom = state.nav.startBottom = state.nav.targetBottom = newBottom;
+        state.nav.indicatorInitialized = true;
+        state.nav.animating = false;
+        if (navHwnd) {
+            InvalidateRect(navHwnd, nullptr, FALSE);
+        }
+        return;
+    }
+
+    const int stepDist = std::abs(newIdx - state.nav.selectedIdx);
+    state.nav.selectedIdx = newIdx;
+    state.nav.startTop = state.nav.curTop;
+    state.nav.startBottom = state.nav.curBottom;
+    state.nav.targetTop = newTop;
+    state.nav.targetBottom = newBottom;
+    state.nav.animStartMs = NowMs();
+    state.nav.animDurationMs = std::clamp(380.0 + std::max(0, stepDist - 1) * 18.0, 380.0, 450.0);
+    state.nav.animating = true;
+    if (navHwnd) {
+        InvalidateRect(navHwnd, nullptr, FALSE);
+    }
+}
+
+void StepNavSidebarAnimation(HWND navHwnd, QuickActionState& state, double nowMs) {
+    if (!state.nav.animating) {
+        return;
+    }
+
+    const double durationMs = std::max(1.0, state.nav.animDurationMs);
+    const double elapsed = nowMs - state.nav.animStartMs;
+    const double t = std::clamp(elapsed / durationMs, 0.0, 1.0);
+    if (t >= 1.0) {
+        state.nav.curTop = state.nav.targetTop;
+        state.nav.curBottom = state.nav.targetBottom;
+        state.nav.animating = false;
+    } else {
+        constexpr double kHoldMs = 55.0;
+        if (elapsed <= kHoldMs) {
+            // 動き出し前に一瞬グッと溜める
+            state.nav.curTop = state.nav.startTop;
+            state.nav.curBottom = state.nav.startBottom;
+        } else {
+            const double moveDuration = std::max(1.0, durationMs - kHoldMs);
+            const double moveT = std::clamp((elapsed - kHoldMs) / moveDuration, 0.0, 1.0);
+
+            // cubic-bezier(0.72, 0.0, 0.15, 1.0): 溜めから滑らかに加速して着地
+            auto evalCubicBezier = [](double targetX, double x1, double x2) {
+                double lo = 0.0;
+                double hi = 1.0;
+                double u = targetX;
+                for (int iter = 0; iter < 14; ++iter) {
+                    u = 0.5 * (lo + hi);
+                    const double inv = 1.0 - u;
+                    const double bx = 3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u;
+                    if (bx < targetX) {
+                        lo = u;
+                    } else {
+                        hi = u;
+                    }
+                }
+                u = 0.5 * (lo + hi);
+                const double inv = 1.0 - u;
+                return 3.0 * inv * u * u + u * u * u;
+            };
+
+            constexpr double kPi = 3.14159265358979323846;
+            const double progress = evalCubicBezier(moveT, 0.72, 0.15);
+            const double startCenter = (state.nav.startTop + state.nav.startBottom) * 0.5;
+            const double targetCenter = (state.nav.targetTop + state.nav.targetBottom) * 0.5;
+            const double curCenter = startCenter + (targetCenter - startCenter) * progress;
+            const double restH = std::max(4.0, state.nav.targetBottom - state.nav.targetTop);
+            const double curH = restH * (1.0 + 0.15 * std::sin(kPi * progress));
+            const double halfH = curH * 0.5;
+            state.nav.curTop = curCenter - halfH;
+            state.nav.curBottom = curCenter + halfH;
+        }
+    }
+
+    if (navHwnd) {
+        InvalidateRect(navHwnd, nullptr, FALSE);
+    }
+}
+
+LRESULT CALLBACK NavSidebarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<QuickActionState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        state = reinterpret_cast<QuickActionState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_GETDLGCODE:
+        return DLGC_WANTARROWS;
+
+    case WM_MOUSEMOVE:
+        if (state) {
+            if (!state->nav.trackingMouse) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&tme);
+                state->nav.trackingMouse = true;
+            }
+            const int ptY = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+            const int itemH = state->Scale(36);
+            const int hitIdx = (ptY >= 0 && itemH > 0) ? (ptY / itemH) : -1;
+            const int clampedHit = (hitIdx >= 0 && hitIdx < kTabCount) ? hitIdx : -1;
+            if (clampedHit != state->nav.hoverIdx) {
+                state->nav.hoverIdx = clampedHit;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+        return 0;
+
+    case WM_MOUSELEAVE:
+        if (state) {
+            state->nav.trackingMouse = false;
+            if (state->nav.hoverIdx != -1) {
+                state->nav.hoverIdx = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+        return 0;
+
+    case WM_LBUTTONDOWN:
+        if (state) {
+            SetFocus(hwnd);
+            const int ptY = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+            const int itemH = state->Scale(36);
+            const int hitIdx = (ptY >= 0 && itemH > 0) ? (ptY / itemH) : -1;
+            if (hitIdx >= 0 && hitIdx < kTabCount && hitIdx != state->nav.selectedIdx) {
+                HWND parent = GetParent(hwnd);
+                if (parent) {
+                    SendMessageW(parent, kMsgNavSelectionChanged, static_cast<WPARAM>(hitIdx), 0);
+                }
+            }
+        }
+        return 0;
+
+    case WM_KEYDOWN:
+        if (state) {
+            int nextIdx = state->nav.selectedIdx;
+            if (wParam == VK_UP) {
+                nextIdx = std::max(0, state->nav.selectedIdx - 1);
+            } else if (wParam == VK_DOWN) {
+                nextIdx = std::min(kTabCount - 1, state->nav.selectedIdx + 1);
+            } else if (wParam == VK_HOME) {
+                nextIdx = 0;
+            } else if (wParam == VK_END) {
+                nextIdx = kTabCount - 1;
+            } else {
+                break;
+            }
+            if (nextIdx != state->nav.selectedIdx) {
+                HWND parent = GetParent(hwnd);
+                if (parent) {
+                    SendMessageW(parent, kMsgNavSelectionChanged, static_cast<WPARAM>(nextIdx), 0);
+                }
+            }
+            return 0;
+        }
+        break;
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        const int w = rc.right - rc.left;
+        const int h = rc.bottom - rc.top;
+        if (state && hdc && w > 0 && h > 0) {
+            HDC memDc = CreateCompatibleDC(hdc);
+            if (!state->nav.backBmp || state->nav.backW != w || state->nav.backH != h) {
+                if (state->nav.backBmp) {
+                    DeleteObject(state->nav.backBmp);
+                    state->nav.backBmp = nullptr;
+                }
+                state->nav.backBmp = CreateCompatibleBitmap(hdc, w, h);
+                state->nav.backW = w;
+                state->nav.backH = h;
+            }
+            HBITMAP memBmp = state->nav.backBmp;
+            if (memDc && memBmp) {
+                HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+                FillRect(memDc, &rc, GetSysColorBrush(COLOR_BTNFACE));
+
+                const int itemH = state->Scale(36);
+                HWND parent = GetParent(hwnd);
+                const COLORREF accent = parent ? state->GetEffectivePreviewAccent(parent) : RGB(0, 120, 212);
+                SetBkMode(memDc, TRANSPARENT);
+
+                for (int i = 0; i < kTabCount; ++i) {
+                    const bool selected = (i == state->nav.selectedIdx);
+                    const bool hovered = (!selected && i == state->nav.hoverIdx);
+                    RECT pillRc{
+                        state->Scale(2),
+                        i * itemH + state->Scale(2),
+                        w - state->Scale(2),
+                        (i + 1) * itemH - state->Scale(2)
+                    };
+
+                    if (selected || hovered) {
+                        const COLORREF fillCol = selected ? RGB(226, 226, 226) : RGB(233, 233, 233);
+                        HBRUSH bgBr = CreateSolidBrush(fillCol);
+                        HGDIOBJ oldPen = SelectObject(memDc, GetStockObject(NULL_PEN));
+                        HGDIOBJ oldBr = SelectObject(memDc, bgBr);
+                        RoundRect(
+                            memDc,
+                            pillRc.left, pillRc.top, pillRc.right, pillRc.bottom,
+                            state->Scale(6), state->Scale(6));
+                        SelectObject(memDc, oldBr);
+                        SelectObject(memDc, oldPen);
+                        DeleteObject(bgBr);
+                    }
+
+                    const auto& navItem = kNavItems[i];
+                    RECT iconRc{
+                        pillRc.left + state->Scale(12),
+                        pillRc.top,
+                        pillRc.left + state->Scale(32),
+                        pillRc.bottom
+                    };
+                    HGDIOBJ oldIconF = SelectObject(
+                        memDc,
+                        state->fluentIconFont ? state->fluentIconFont : state->uiFont);
+                    SetTextColor(memDc, selected ? accent : RGB(82, 82, 82));
+                    DrawTextW(memDc, navItem.glyph, -1, &iconRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    SelectObject(memDc, oldIconF);
+
+                    RECT textRc{
+                        iconRc.right + state->Scale(6),
+                        pillRc.top,
+                        pillRc.right - state->Scale(8),
+                        pillRc.bottom
+                    };
+                    HGDIOBJ oldTextF = SelectObject(memDc, state->uiFont);
+                    SetTextColor(memDc, selected ? RGB(20, 20, 20) : RGB(42, 42, 42));
+                    DrawTextW(memDc, navItem.label, -1, &textRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    SelectObject(memDc, oldTextF);
+                }
+
+                // ぬるっと伸びて追いつくアクセントバー（全項目をまたいで滑らかに描画）
+                if (state->nav.indicatorInitialized) {
+                    const int barW = std::max(3, state->Scale(3));
+                    const int barLeft = state->Scale(4);
+                    const int barTop = static_cast<int>(std::round(state->nav.curTop));
+                    const int barBottom = std::max(
+                        barTop + barW,
+                        static_cast<int>(std::round(state->nav.curBottom)));
+                    HPEN barPen = CreatePen(PS_SOLID, 1, accent);
+                    HBRUSH barBr = CreateSolidBrush(accent);
+                    HGDIOBJ oldPen = SelectObject(memDc, barPen);
+                    HGDIOBJ oldBr = SelectObject(memDc, barBr);
+                    RoundRect(memDc, barLeft, barTop, barLeft + barW, barBottom, barW, barW);
+                    SelectObject(memDc, oldBr);
+                    SelectObject(memDc, oldPen);
+                    DeleteObject(barBr);
+                    DeleteObject(barPen);
+                }
+
+                BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+                SelectObject(memDc, oldBmp);
+            }
+            if (memDc) DeleteDC(memDc);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    default:
+        break;
+    }
+
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+LRESULT CALLBACK PaneFadeOverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<QuickActionState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        state = reinterpret_cast<QuickActionState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN: {
+        HWND parent = GetParent(hwnd);
+        if (parent) {
+            SendMessageW(parent, kMsgPaneFinishTransition, 0, 0);
+        }
+        return 0;
+    }
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        const int w = rc.right - rc.left;
+        const int h = rc.bottom - rc.top;
+        if (state && hdc && state->tabPageBgBrush && w > 0 && h > 0) {
+            HDC memDc = CreateCompatibleDC(hdc);
+            if (!state->paneBackBmp || state->paneBackW != w || state->paneBackH != h) {
+                if (state->paneBackBmp) {
+                    DeleteObject(state->paneBackBmp);
+                    state->paneBackBmp = nullptr;
+                }
+                state->paneBackBmp = CreateCompatibleBitmap(hdc, w, h);
+                state->paneBackW = w;
+                state->paneBackH = h;
+            }
+            HBITMAP memBmp = state->paneBackBmp;
+            if (memDc && memBmp) {
+                HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+                FillRect(memDc, &rc, state->tabPageBgBrush);
+
+                if (state->paneSnapBmp && state->paneFadeAlpha > 0 &&
+                    state->paneSnapW == w && state->paneSnapH == h) {
+                    const int dy = std::clamp(state->paneSlideOffsetY, 0, h);
+                    const int drawH = h - dy;
+                    if (drawH > 0) {
+                        HDC srcDc = CreateCompatibleDC(hdc);
+                        if (srcDc) {
+                            HGDIOBJ oldSrc = SelectObject(srcDc, state->paneSnapBmp);
+                            BLENDFUNCTION bf{};
+                            bf.BlendOp = AC_SRC_OVER;
+                            bf.SourceConstantAlpha = state->paneFadeAlpha;
+                            AlphaBlend(memDc, 0, dy, w, drawH, srcDc, 0, 0, w, drawH, bf);
+                            SelectObject(srcDc, oldSrc);
+                            DeleteDC(srcDc);
+                        }
+                    }
+                }
+
+                BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+                SelectObject(memDc, oldBmp);
+            }
+            if (memDc) DeleteDC(memDc);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    default:
+        break;
+    }
+
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
 
 void UpdateAccentUi(HWND hwnd, QuickActionState& state) {
     const bool isCustom = state.IsCustomAccentSelected(hwnd);
@@ -758,6 +843,10 @@ void UpdateAccentUi(HWND hwnd, QuickActionState& state) {
     HWND swatch = GetDlgItem(hwnd, kIdAccentSwatch);
     if (swatch) {
         InvalidateRect(swatch, nullptr, FALSE);
+    }
+    HWND navList = GetDlgItem(hwnd, kIdNavList);
+    if (navList) {
+        InvalidateRect(navList, nullptr, FALSE);
     }
 }
 
@@ -820,7 +909,7 @@ void UpdateSnippetPreview(HWND hwnd, QuickActionState& state, bool forceRedraw =
     }
 }
 
-void RefreshSlotRowsUi(HWND hwnd, QuickActionState& state) {
+void RefreshSlotRowsUi(HWND hwnd, QuickActionState& state, bool applyVisibility = true) {
     if (state.slots.empty()) {
         state.slots.push_back({ L"\uE823", L"yyyy/mm/dd(ddd) HH:nn:ss" });
     }
@@ -842,16 +931,18 @@ void RefreshSlotRowsUi(HWND hwnd, QuickActionState& state) {
         HWND addBtn = GetDlgItem(hwnd, kIdSlotAddBase + i);
         HWND remBtn = GetDlgItem(hwnd, kIdSlotRemoveBase + i);
 
-        const int showCmd = visible ? SW_SHOW : SW_HIDE;
-        if (iconCb) ShowWindow(iconCb, showCmd);
-        if (textEd) ShowWindow(textEd, showCmd);
-        if (addBtn) {
-            ShowWindow(addBtn, showCmd);
-            EnableWindow(addBtn, visible && canAdd);
-        }
-        if (remBtn) {
-            ShowWindow(remBtn, showCmd);
-            EnableWindow(remBtn, visible && canRemove);
+        if (applyVisibility) {
+            const int showCmd = visible ? SW_SHOW : SW_HIDE;
+            if (iconCb) ShowWindow(iconCb, showCmd);
+            if (textEd) ShowWindow(textEd, showCmd);
+            if (addBtn) {
+                ShowWindow(addBtn, showCmd);
+                EnableWindow(addBtn, visible && canAdd);
+            }
+            if (remBtn) {
+                ShowWindow(remBtn, showCmd);
+                EnableWindow(remBtn, visible && canRemove);
+            }
         }
 
         if (rowActive) {
@@ -870,8 +961,10 @@ void RefreshSlotRowsUi(HWND hwnd, QuickActionState& state) {
         const int previewY = state.snippetRowsTopY + count * state.snippetRowStepY + state.Scale(6);
         const int availH = std::max(state.Scale(48), state.snippetTabBottomY - previewY);
         const int previewH = std::min(availH, state.Scale(96));
-        MoveWindow(previewCtrl, state.snippetPreviewX, previewY, state.snippetPreviewW, previewH, TRUE);
-        ShowWindow(previewCtrl, isSnippetTab ? SW_SHOW : SW_HIDE);
+        MoveWindow(previewCtrl, state.snippetPreviewX, previewY, state.snippetPreviewW, previewH, applyVisibility ? TRUE : FALSE);
+        if (applyVisibility) {
+            ShowWindow(previewCtrl, isSnippetTab ? SW_SHOW : SW_HIDE);
+        }
     }
 
     if (state.activePreviewSlotIndex >= count) {
@@ -880,11 +973,9 @@ void RefreshSlotRowsUi(HWND hwnd, QuickActionState& state) {
     UpdateSnippetPreview(hwnd, state, true);
 }
 
-void SwitchActiveTab(HWND hwnd, QuickActionState& state, int newTab) {
-    state.activeTab = std::clamp(newTab, 0, kTabCount - 1);
-
+void SetActiveTabControlsVisible(HWND hwnd, QuickActionState& state, bool showActive) {
     for (int t = 0; t < kTabCount; ++t) {
-        const bool show = (t == state.activeTab);
+        const bool show = showActive && (t == state.activeTab);
         for (HWND ctrl : state.tabControls[static_cast<size_t>(t)]) {
             if (ctrl) {
                 ShowWindow(ctrl, show ? SW_SHOW : SW_HIDE);
@@ -892,11 +983,267 @@ void SwitchActiveTab(HWND hwnd, QuickActionState& state, int newTab) {
         }
     }
 
-    RefreshSlotRowsUi(hwnd, state);
-    if (state.activeTab == 5) {
+    if (showActive) {
+        RefreshSlotRowsUi(hwnd, state);
+    } else {
+        for (int i = 0; i < kMaxSnippetSlots; ++i) {
+            if (HWND c = GetDlgItem(hwnd, kIdSlotIconBase + i)) ShowWindow(c, SW_HIDE);
+            if (HWND c = GetDlgItem(hwnd, kIdSlotTextBase + i)) ShowWindow(c, SW_HIDE);
+            if (HWND c = GetDlgItem(hwnd, kIdSlotAddBase + i)) ShowWindow(c, SW_HIDE);
+            if (HWND c = GetDlgItem(hwnd, kIdSlotRemoveBase + i)) ShowWindow(c, SW_HIDE);
+        }
+        if (HWND previewCtrl = GetDlgItem(hwnd, kIdSnippetPreview)) {
+            ShowWindow(previewCtrl, SW_HIDE);
+        }
+    }
+}
+
+void ClearShortcutComboSelection(HWND hwnd) {
+    if (HWND scCombo = GetDlgItem(hwnd, kIdShortcutCombo)) {
+        // MAKELPARAM(-1, 0) は子 EDIT へ 65535 として渡り全選択になることがあるため 0,0 で確実に選択解除する
+        SendMessageW(scCombo, CB_SETEDITSEL, 0, MAKELPARAM(0, 0));
+        COMBOBOXINFO cbi{};
+        cbi.cbSize = sizeof(cbi);
+        if (GetComboBoxInfo(scCombo, &cbi) && cbi.hwndItem && cbi.hwndItem != scCombo) {
+            SendMessageW(cbi.hwndItem, EM_SETSEL, 0, 0);
+        }
+    }
+}
+
+void FinishRightPaneTransition(HWND hwnd, QuickActionState& state) {
+    state.paneFading = false;
+    SendMessageW(hwnd, WM_SETREDRAW, FALSE, 0);
+    SetActiveTabControlsVisible(hwnd, state, true);
+    if (state.activeTab == 3) {
+        ClearShortcutComboSelection(hwnd);
+    } else if (state.activeTab == 5) {
         UpdatePaletteUi(hwnd, state);
     }
-    InvalidateRect(hwnd, nullptr, TRUE);
+    if (state.paneFadeHwnd && IsWindow(state.paneFadeHwnd)) {
+        ShowWindow(state.paneFadeHwnd, SW_HIDE);
+    }
+    SendMessageW(hwnd, WM_SETREDRAW, TRUE, 0);
+    RedrawWindow(
+        hwnd,
+        &state.contentPaneRect,
+        nullptr,
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+}
+
+bool CaptureRightPaneSnapshot(HWND hwnd, QuickActionState& state) {
+    const int paneX = state.contentPaneRect.left + 1;
+    const int paneY = state.contentPaneRect.top + 1;
+    const int paneW = (state.contentPaneRect.right - state.contentPaneRect.left) - 2;
+    const int paneH = (state.contentPaneRect.bottom - state.contentPaneRect.top) - 2;
+    if (paneW <= 0 || paneH <= 0 || !state.tabPageBgBrush) {
+        return false;
+    }
+
+    HDC wndDc = GetDC(hwnd);
+    if (!wndDc) {
+        return false;
+    }
+
+    if (!state.paneSnapBmp || state.paneSnapW != paneW || state.paneSnapH != paneH) {
+        if (state.paneSnapBmp) {
+            DeleteObject(state.paneSnapBmp);
+            state.paneSnapBmp = nullptr;
+        }
+        state.paneSnapBmp = CreateCompatibleBitmap(wndDc, paneW, paneH);
+        state.paneSnapW = paneW;
+        state.paneSnapH = paneH;
+    }
+
+    bool captured = false;
+    if (state.paneSnapBmp) {
+        HDC snapDc = CreateCompatibleDC(wndDc);
+        if (snapDc) {
+            HGDIOBJ oldSnapBmp = SelectObject(snapDc, state.paneSnapBmp);
+            RECT fullRc{ 0, 0, paneW, paneH };
+            FillRect(snapDc, &fullRc, state.tabPageBgBrush);
+
+            auto renderCtrlOffscreen = [&](HWND ctrl) {
+                if (!ctrl || !IsWindow(ctrl)) return;
+                RECT cr{};
+                if (!GetWindowRect(ctrl, &cr)) return;
+                const int cw = cr.right - cr.left;
+                const int ch = cr.bottom - cr.top;
+                if (cw <= 0 || ch <= 0) return;
+
+                MapWindowPoints(HWND_DESKTOP, hwnd, reinterpret_cast<LPPOINT>(&cr), 2);
+                const int localX = cr.left - paneX;
+                const int localY = cr.top - paneY;
+                const int ctrlId = GetDlgCtrlID(ctrl);
+
+                const bool isOwnerStatic =
+                    (ctrlId == kIdAccentSwatch) ||
+                    (ctrlId == kIdSnippetPreview) ||
+                    (ctrlId >= kIdPaletteSwatchBase && ctrlId < kIdPaletteSwatchBase + kColorPaletteSlots);
+
+                if (isOwnerStatic) {
+                    RECT itemRc{ localX, localY, localX + cw, localY + ch };
+                    const LONG_PTR exStyle = GetWindowLongPtrW(ctrl, GWL_EXSTYLE);
+                    if ((exStyle & WS_EX_STATICEDGE) != 0 && cw > 2 && ch > 2) {
+                        DrawEdge(snapDc, &itemRc, BDR_SUNKENOUTER, BF_RECT | BF_FLAT);
+                        InflateRect(&itemRc, -1, -1);
+                    }
+                    DRAWITEMSTRUCT dis{};
+                    dis.CtlType = ODT_STATIC;
+                    dis.CtlID = static_cast<UINT>(ctrlId);
+                    dis.itemAction = ODA_DRAWENTIRE;
+                    dis.hwndItem = ctrl;
+                    dis.hDC = snapDc;
+                    dis.rcItem = itemRc;
+                    SendMessageW(hwnd, WM_DRAWITEM, static_cast<WPARAM>(ctrlId), reinterpret_cast<LPARAM>(&dis));
+                } else {
+                    // 非表示状態だと ComboBox 等の標準コントロールが文字描画をスキップするため、
+                    // WM_PRINT の間だけ WS_VISIBLE ビットを立てて本物そのままを描かせる
+                    const LONG_PTR origStyle = GetWindowLongPtrW(ctrl, GWL_STYLE);
+                    const bool tempVisible = ((origStyle & WS_VISIBLE) == 0);
+                    if (tempVisible) {
+                        SetWindowLongPtrW(ctrl, GWL_STYLE, origStyle | WS_VISIBLE);
+                    }
+                    if (ctrlId == kIdShortcutCombo) {
+                        // 撮影直前に選択範囲を確実に 0 文字へ戻し、アニメーション開始時から青反転させない
+                        ClearShortcutComboSelection(hwnd);
+                    }
+
+                    const int saved = SaveDC(snapDc);
+                    SetViewportOrgEx(snapDc, localX, localY, nullptr);
+                    SendMessageW(
+                        ctrl,
+                        WM_PRINT,
+                        reinterpret_cast<WPARAM>(snapDc),
+                        PRF_CLIENT | PRF_NONCLIENT | PRF_CHILDREN | PRF_ERASEBKGND);
+                    RestoreDC(snapDc, saved);
+
+                    if (tempVisible) {
+                        SetWindowLongPtrW(ctrl, GWL_STYLE, origStyle);
+                    }
+                }
+            };
+
+            const auto& tabCtrls = state.tabControls[static_cast<size_t>(state.activeTab)];
+            for (HWND ctrl : tabCtrls) {
+                renderCtrlOffscreen(ctrl);
+            }
+            if (state.activeTab == 2) {
+                const int count = std::min(kMaxSnippetSlots, static_cast<int>(state.slots.size()));
+                for (int i = 0; i < count; ++i) {
+                    renderCtrlOffscreen(GetDlgItem(hwnd, kIdSlotIconBase + i));
+                    renderCtrlOffscreen(GetDlgItem(hwnd, kIdSlotTextBase + i));
+                    renderCtrlOffscreen(GetDlgItem(hwnd, kIdSlotAddBase + i));
+                    renderCtrlOffscreen(GetDlgItem(hwnd, kIdSlotRemoveBase + i));
+                }
+                renderCtrlOffscreen(GetDlgItem(hwnd, kIdSnippetPreview));
+            }
+
+            SelectObject(snapDc, oldSnapBmp);
+            DeleteDC(snapDc);
+            captured = true;
+        }
+    }
+
+    ReleaseDC(hwnd, wndDc);
+    return captured;
+}
+
+void SwitchActiveTab(HWND hwnd, QuickActionState& state, int newTab, bool animate = true) {
+    const int clamped = std::clamp(newTab, 0, kTabCount - 1);
+    const bool tabChanged = (clamped != state.activeTab);
+
+    if (animate && tabChanged) {
+        state.paneFading = false;
+        // 新しいページを表示する前に本物コントロールを隠し、即座に背景色キャンバスを表示する
+        SetActiveTabControlsVisible(hwnd, state, false);
+        state.paneFadeAlpha = 0;
+        state.paneSlideOffsetY = state.Scale(32);
+        if (state.paneFadeHwnd && IsWindow(state.paneFadeHwnd)) {
+            SetWindowPos(
+                state.paneFadeHwnd,
+                HWND_TOP,
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(state.paneFadeHwnd, nullptr, FALSE);
+            UpdateWindow(state.paneFadeHwnd);
+        }
+
+        state.activeTab = clamped;
+        NavSidebarSetSelection(GetDlgItem(hwnd, kIdNavList), state, state.activeTab, true);
+
+        // 非表示のまま最新値へ更新してから裏描画でスナップショットを取得
+        if (state.activeTab == 2) {
+            RefreshSlotRowsUi(hwnd, state, false);
+        } else if (state.activeTab == 3) {
+            ClearShortcutComboSelection(hwnd);
+        } else if (state.activeTab == 5) {
+            UpdatePaletteUi(hwnd, state);
+        }
+
+        if (state.paneFadeHwnd && IsWindow(state.paneFadeHwnd) && CaptureRightPaneSnapshot(hwnd, state)) {
+            state.paneFadeStartMs = NowMs();
+            state.paneFading = true;
+        } else {
+            FinishRightPaneTransition(hwnd, state);
+        }
+        return;
+    }
+
+    state.paneFading = false;
+    if (state.paneFadeHwnd && IsWindow(state.paneFadeHwnd)) {
+        ShowWindow(state.paneFadeHwnd, SW_HIDE);
+    }
+
+    state.activeTab = clamped;
+    NavSidebarSetSelection(GetDlgItem(hwnd, kIdNavList), state, state.activeTab, false);
+    SetActiveTabControlsVisible(hwnd, state, true);
+    if (state.activeTab == 3) {
+        ClearShortcutComboSelection(hwnd);
+    } else if (state.activeTab == 5) {
+        UpdatePaletteUi(hwnd, state);
+    }
+    InvalidateRect(hwnd, &state.contentPaneRect, FALSE);
+}
+
+void StepRightPaneAnimation(HWND hwnd, QuickActionState& state, double nowMs) {
+    if (!state.paneFading) {
+        return;
+    }
+
+    constexpr double kClearMs = 45.0;
+    constexpr double kEnterMs = 300.0;
+    const double elapsed = nowMs - state.paneFadeStartMs;
+    if (elapsed <= kClearMs) {
+        state.paneFadeAlpha = 0;
+        state.paneSlideOffsetY = state.Scale(32);
+        if (state.paneFadeHwnd && IsWindow(state.paneFadeHwnd)) {
+            InvalidateRect(state.paneFadeHwnd, nullptr, FALSE);
+        }
+    } else if (elapsed < kClearMs + kEnterMs) {
+        const double t = std::clamp((elapsed - kClearMs) / kEnterMs, 0.0, 1.0);
+        const double alphaT = std::min(1.0, t * 1.4);
+        const double invA = 1.0 - alphaT;
+        const double alphaEased = 1.0 - invA * invA * invA;
+
+        const double invS = 1.0 - t;
+        const double invS2 = invS * invS;
+        const double slideEased = 1.0 - invS2 * invS2;
+
+        state.paneFadeAlpha = static_cast<BYTE>(std::clamp(std::round(255.0 * alphaEased), 0.0, 255.0));
+        state.paneSlideOffsetY = static_cast<int>(std::round(static_cast<double>(state.Scale(32)) * (1.0 - slideEased)));
+        if (state.paneFadeHwnd && IsWindow(state.paneFadeHwnd)) {
+            InvalidateRect(state.paneFadeHwnd, nullptr, FALSE);
+        }
+    } else {
+        FinishRightPaneTransition(hwnd, state);
+    }
+}
+
+void StepAllAnimations(HWND hwnd, QuickActionState& state) {
+    const double nowMs = NowMs();
+    StepNavSidebarAnimation(GetDlgItem(hwnd, kIdNavList), state, nowMs);
+    StepRightPaneAnimation(hwnd, state, nowMs);
+    UpdateWindow(hwnd);
 }
 
 void UpdateChargeNotchLabel(HWND hwnd) {
@@ -960,6 +1307,7 @@ void PopulateFromConfig(HWND hwnd, QuickActionState& state, const UClockConfig& 
 
     // タブ 3: ショートカット
     SetWindowTextW(GetDlgItem(hwnd, kIdShortcutCombo), cfg.shortcutKeys.empty() ? L"Win+Tab" : cfg.shortcutKeys.c_str());
+    ClearShortcutComboSelection(hwnd);
     SendMessageW(GetDlgItem(hwnd, kIdMenuShowShortcutCheck), BM_SETCHECK, cfg.menuShowShortcut ? BST_CHECKED : BST_UNCHECKED, 0);
 
     // タブ 4: カフェイン
@@ -986,7 +1334,7 @@ void PopulateFromConfig(HWND hwnd, QuickActionState& state, const UClockConfig& 
     UpdateAccentUi(hwnd, state);
     UpdatePaletteUi(hwnd, state);
     UpdateChargeNotchLabel(hwnd);
-    SwitchActiveTab(hwnd, state, state.activeTab);
+    SwitchActiveTab(hwnd, state, state.activeTab, false);
 }
 
 bool SaveAndApply(HWND hwnd, QuickActionState& state) {
@@ -999,7 +1347,6 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
             L"タイマーの既定時間は 1〜180 の整数（分）で入力してください。",
             L"UClock 設定エラー",
             MB_OK | MB_ICONWARNING);
-        TabCtrl_SetCurSel(GetDlgItem(hwnd, kIdTabControl), 1);
         SwitchActiveTab(hwnd, state, 1);
         return false;
     }
@@ -1011,7 +1358,6 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
             L"チャージしきい値は 60〜2400 の整数で入力してください。\n（「スクロールで計測...」ボタンで自動設定できます）",
             L"UClock 設定エラー",
             MB_OK | MB_ICONWARNING);
-        TabCtrl_SetCurSel(GetDlgItem(hwnd, kIdTabControl), 0);
         SwitchActiveTab(hwnd, state, 0);
         return false;
     }
@@ -1023,7 +1369,6 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
             L"ショートカットキーの指定が正しくありません。\n例: Win+Tab, Win+Shift+S, Ctrl+Alt+T",
             L"UClock 設定エラー",
             MB_OK | MB_ICONWARNING);
-        TabCtrl_SetCurSel(GetDlgItem(hwnd, kIdTabControl), 3);
         SwitchActiveTab(hwnd, state, 3);
         return false;
     }
@@ -1111,51 +1456,47 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
     NONCLIENTMETRICSW ncm{};
     ncm.cbSize = sizeof(ncm);
     if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
-        ncm.lfMessageFont.lfHeight = -MulDiv(9, static_cast<int>(state.dpi), 72);
+        ncm.lfMessageFont.lfHeight = -MulDiv(21, static_cast<int>(state.dpi), 144);
         state.uiFont = CreateFontIndirectW(&ncm.lfMessageFont);
         LOGFONTW helpLf = ncm.lfMessageFont;
-        helpLf.lfHeight = -MulDiv(8, static_cast<int>(state.dpi), 72);
+        helpLf.lfHeight = -MulDiv(9, static_cast<int>(state.dpi), 72);
         state.helpFont = CreateFontIndirectW(&helpLf);
+        state.ownsUiFonts = true;
     } else {
         state.uiFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
         state.helpFont = state.uiFont;
+        state.ownsUiFonts = false;
     }
     state.fluentIconFont = CreateFontW(
-        -MulDiv(11, static_cast<int>(state.dpi), 72),
+        -MulDiv(25, static_cast<int>(state.dpi), 144),
         0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
         L"Segoe Fluent Icons");
     state.previewBgBrush = CreateSolidBrush(RGB(32, 32, 32));
-
-    const int margin = S(14);
-    const int contentW = S(548);
-    const int tabY = S(12);
-    const int tabH = S(390);
-
-    // 6 タブ完全独立（全般 / タイマー / 定型テキスト / ショートカット / カフェイン / スポイト）
-    HWND tabCtrl = CreateChild(
-        hwnd, state.hInstance, WC_TABCONTROLW, L"",
-        WS_CLIPSIBLINGS | WS_TABSTOP, 0,
-        margin, tabY, contentW, tabH, kIdTabControl, state.uiFont);
-
-    state.tabPageBgColor = QueryTabBodyColor(tabCtrl);
+    state.tabPageBgColor = RGB(250, 250, 250);
     state.tabPageBgBrush = CreateSolidBrush(state.tabPageBgColor);
 
-    const wchar_t* tabLabels[kTabCount] = {
-        L"全般",
-        L"タイマー",
-        L"定型テキスト",
-        L"ショートカット",
-        L"カフェイン",
-        L"スポイト",
-    };
-    for (int i = 0; i < kTabCount; ++i) {
-        TCITEMW tie{};
-        tie.mask = TCIF_TEXT;
-        tie.pszText = const_cast<LPWSTR>(tabLabels[i]);
-        TabCtrl_InsertItem(tabCtrl, i, &tie);
-    }
+    const int margin = S(12);
+    const int navW = S(152);
+    const int navGap = S(10);
+    const int paneX = margin + navW + navGap;
+    const int paneY = S(12);
+    const int paneW = S(548);
+    const int paneH = S(372);
+    state.contentPaneRect = RECT{ paneX, paneY, paneX + paneW, paneY + paneH };
+
+    // 左サイドバー（Windows 11 設定風のアニメーション付きカテゴリ一覧）
+    CreateWindowExW(
+        0,
+        kNavSidebarWndClass,
+        L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        margin, paneY, navW, paneH,
+        hwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdNavList)),
+        state.hInstance,
+        &state);
 
     auto AddToTab = [&](int tabIdx, HWND ctrl) {
         if (ctrl) {
@@ -1164,10 +1505,10 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         return ctrl;
     };
 
-    const int pageX = margin + S(14);
-    const int pageY = tabY + S(36);
-    const int pageW = contentW - S(28);
-    const int pageBottom = tabY + tabH - S(12);
+    const int pageX = paneX + S(14);
+    const int pageY = paneY + S(12);
+    const int pageW = paneW - S(28);
+    const int pageBottom = paneY + paneH - S(12);
 
     // ==========================================================================
     // タブ 0: 全般（割り当て・共通チャージ操作・アクセントカラー）
@@ -1345,8 +1686,9 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         y += S(216);
         AddToTab(1, CreateChild(
             hwnd, state.hInstance, L"STATIC",
-            L"※ タイマー稼働中に割り当て方向へスクロールすると残り時間を確認でき、ダブルクリックで停止できます。",
-            SS_LEFT, 0, pageX + S(4), y, pageW - S(8), S(32), 0, state.helpFont));
+            L"※ タイマー稼働中に割り当て方向へスクロールすると残り時間を確認でき、ダブルクリックで停止できます。\r\n"
+            L"※ コンテキストメニューからの停止は確認ダイアログを出さずに実行されます。",
+            SS_LEFT, 0, pageX + S(4), y, pageW - S(8), S(48), 0, state.helpFont));
     }
 
     // ==========================================================================
@@ -1445,6 +1787,17 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
             fieldX, iy, S(204), S(160), kIdShortcutCombo, state.uiFont));
         for (const auto* sc : kShortcutPresets) {
             SendMessageW(scCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(sc));
+        }
+        // 非フォーカス時に全選択の青い反転表示が残らないよう内部 EDIT の ES_NOHIDESEL を解除する
+        if (scCb) {
+            COMBOBOXINFO cbi{};
+            cbi.cbSize = sizeof(cbi);
+            if (GetComboBoxInfo(scCb, &cbi) && cbi.hwndItem && cbi.hwndItem != scCb) {
+                const LONG_PTR editStyle = GetWindowLongPtrW(cbi.hwndItem, GWL_STYLE);
+                if ((editStyle & ES_NOHIDESEL) != 0) {
+                    SetWindowLongPtrW(cbi.hwndItem, GWL_STYLE, editStyle & ~static_cast<LONG_PTR>(ES_NOHIDESEL));
+                }
+            }
         }
 
         iy += S(28);
@@ -1598,11 +1951,11 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
     // ==========================================================================
     // 下部共通ボタン行 ＋ コピーライト
     // ==========================================================================
-    const int btnY = tabY + tabH + S(12);
+    const int btnY = paneY + paneH + S(12);
     const int btnH = S(30);
     const int btnW = S(88);
     const int btnGap = S(8);
-    const int rightEnd = margin + contentW;
+    const int rightEnd = paneX + paneW;
 
     CreateChild(
         hwnd, state.hInstance, L"BUTTON", L"既定に戻す",
@@ -1622,9 +1975,21 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         rightEnd - btnW * 3 - btnGap * 2, btnY, btnW, btnH, IDOK, state.uiFont);
 
     CreateChild(
-        hwnd, state.hInstance, L"STATIC", L"UClock v1.2.0  \u00A9 2026 chiroru",
+        hwnd, state.hInstance, L"STATIC", L"UClock v1.2.1  \u00A9 2026 chiroru",
         SS_RIGHT | SS_NOPREFIX, 0,
-        margin, btnY + btnH + S(8), contentW, S(18), kIdCopyrightText, state.helpFont);
+        margin, btnY + btnH + S(8), rightEnd - margin, S(18), kIdCopyrightText, state.helpFont);
+
+    // 右ペイン切替フェードイン用のオフスクリーンアニメーションキャンバス（初期非表示）
+    state.paneFadeHwnd = CreateWindowExW(
+        0,
+        kPaneFadeOverlayWndClass,
+        L"",
+        WS_CHILD,
+        paneX + 1, paneY + 1, paneW - 2, paneH - 2,
+        hwnd,
+        nullptr,
+        state.hInstance,
+        &state);
 }
 
 void OpenAccentColorPicker(HWND hwnd, QuickActionState& state) {
@@ -1673,8 +2038,9 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
         state->dpi = GetDpiForWindow(hwnd);
         if (state->dpi == 0) state->dpi = 96;
+        state->cachedSystemAccent = GetWindowsAccentColorRef();
 
-        RECT rc{ 0, 0, state->Scale(576), state->Scale(476) };
+        RECT rc{ 0, 0, state->Scale(734), state->Scale(460) };
         const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
         const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
         AdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, state->dpi);
@@ -1695,15 +2061,80 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     }
 
-    case WM_NOTIFY: {
-        auto* nm = reinterpret_cast<NMHDR*>(lParam);
-        if (state && nm && nm->idFrom == kIdTabControl && nm->code == TCN_SELCHANGE) {
-            const int sel = TabCtrl_GetCurSel(nm->hwndFrom);
-            SwitchActiveTab(hwnd, *state, sel);
-            return 0;
+    case WM_ERASEBKGND: {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        if (state && hdc && state->tabPageBgBrush) {
+            RECT clientRc{};
+            GetClientRect(hwnd, &clientRc);
+            FillRect(hdc, &state->contentPaneRect, state->tabPageBgBrush);
+            HBRUSH borderBr = CreateSolidBrush(RGB(224, 224, 224));
+            if (borderBr) {
+                FrameRect(hdc, &state->contentPaneRect, borderBr);
+                DeleteObject(borderBr);
+            }
+            const int saved = SaveDC(hdc);
+            ExcludeClipRect(
+                hdc,
+                state->contentPaneRect.left,
+                state->contentPaneRect.top,
+                state->contentPaneRect.right,
+                state->contentPaneRect.bottom);
+            FillRect(hdc, &clientRc, GetSysColorBrush(COLOR_BTNFACE));
+            RestoreDC(hdc, saved);
+            return 1;
         }
         break;
     }
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        if (state && hdc) {
+            HBRUSH borderBr = CreateSolidBrush(RGB(224, 224, 224));
+            if (borderBr) {
+                FrameRect(hdc, &state->contentPaneRect, borderBr);
+                DeleteObject(borderBr);
+            }
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case kMsgNavSelectionChanged:
+        if (state) {
+            SwitchActiveTab(hwnd, *state, static_cast<int>(wParam), true);
+        }
+        return 0;
+
+    case kMsgPaneFinishTransition:
+        if (state && state->paneFading) {
+            FinishRightPaneTransition(hwnd, *state);
+        }
+        return 0;
+
+    case WM_ENTERSIZEMOVE:
+        if (state && state->IsAnimating()) {
+            // ドラッグやリサイズ開始時はモーダルループへ入るため進行中のアニメを綺麗に完了させる
+            if (state->nav.animating) {
+                state->nav.curTop = state->nav.targetTop;
+                state->nav.curBottom = state->nav.targetBottom;
+                state->nav.animating = false;
+                if (HWND navHwnd = GetDlgItem(hwnd, kIdNavList)) {
+                    InvalidateRect(navHwnd, nullptr, FALSE);
+                }
+            }
+            if (state->paneFading) {
+                FinishRightPaneTransition(hwnd, *state);
+            }
+        }
+        break;
+
+    case WM_DWMCOLORIZATIONCOLORCHANGED:
+        if (state) {
+            state->cachedSystemAccent = GetWindowsAccentColorRef();
+            UpdateAccentUi(hwnd, *state);
+        }
+        return 0;
 
     case WM_TIMER:
         if (state && wParam == kSnippetPreviewTimerId && state->activeTab == 2) {
@@ -1720,6 +2151,9 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
     case kMsgReloadPalette:
         if (state) {
+            if (state->paneFading) {
+                FinishRightPaneTransition(hwnd, *state);
+            }
             KillTimer(hwnd, kPaletteCopyFeedbackTimerId);
             const UClockConfig latestCfg = ConfigManager::Load(state->iniPath);
             state->paletteHex = latestCfg.colorPalette;
@@ -2035,6 +2469,10 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_DESTROY:
         KillTimer(hwnd, kSnippetPreviewTimerId);
         KillTimer(hwnd, kPaletteCopyFeedbackTimerId);
+        if (state) {
+            state->nav.animating = false;
+            state->paneFading = false;
+        }
         {
             std::lock_guard<std::mutex> lock(g_qaWindowMutex);
             if (g_qaActiveHwnd == hwnd) {
@@ -2057,7 +2495,7 @@ void RunQuickActionUiThread(
     std::function<void()> onConfigSaved) {
     INITCOMMONCONTROLSEX icc{};
     icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_STANDARD_CLASSES | ICC_TAB_CLASSES;
+    icc.dwICC = ICC_STANDARD_CLASSES;
     InitCommonControlsEx(&icc);
 
     HICON hBigIcon = static_cast<HICON>(LoadImageW(
@@ -2066,6 +2504,23 @@ void RunQuickActionUiThread(
     HICON hSmallIcon = static_cast<HICON>(LoadImageW(
         hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+
+    WNDCLASSEXW navWc{};
+    navWc.cbSize = sizeof(navWc);
+    navWc.lpfnWndProc = NavSidebarWndProc;
+    navWc.hInstance = hInstance;
+    navWc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    navWc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    navWc.lpszClassName = kNavSidebarWndClass;
+    RegisterClassExW(&navWc);
+
+    WNDCLASSEXW fadeWc{};
+    fadeWc.cbSize = sizeof(fadeWc);
+    fadeWc.lpfnWndProc = PaneFadeOverlayWndProc;
+    fadeWc.hInstance = hInstance;
+    fadeWc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    fadeWc.lpszClassName = kPaneFadeOverlayWndClass;
+    RegisterClassExW(&fadeWc);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -2084,11 +2539,11 @@ void RunQuickActionUiThread(
     state->onConfigSaved = std::move(onConfigSaved);
 
     HWND hwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
+        WS_EX_DLGMODALFRAME | WS_EX_COMPOSITED,
         kQuickActionWndClass,
         L"UClock - クイックアクションの設定",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 576, 394,
+        CW_USEDEFAULT, CW_USEDEFAULT, 734, 460,
         nullptr,
         nullptr,
         hInstance,
@@ -2114,10 +2569,40 @@ void RunQuickActionUiThread(
     SetForegroundWindow(hwnd);
 
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (!IsDialogMessageW(hwnd, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+    bool running = true;
+    while (running) {
+        if (state->IsAnimating()) {
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) {
+                    running = false;
+                    break;
+                }
+                if (!IsDialogMessageW(hwnd, &msg)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if (!running) {
+                break;
+            }
+            if (IsWindow(hwnd) && state->IsAnimating()) {
+                // モニタの垂直同期 (VSync) に合わせて 1 フレームずつ両アニメを同期進行する
+                if (FAILED(DwmFlush())) {
+                    Sleep(8);
+                }
+                if (IsWindow(hwnd) && state->IsAnimating()) {
+                    StepAllAnimations(hwnd, *state);
+                }
+            }
+        } else {
+            const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+            if (gm <= 0) {
+                break;
+            }
+            if (!IsDialogMessageW(hwnd, &msg)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
 

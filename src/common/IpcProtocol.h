@@ -40,11 +40,8 @@ constexpr wchar_t kShutdownRestartExplorerEventName[] = L"Local\\UClock_Shutdown
 // クイックアクション設定 GUI 表示要求イベント
 constexpr wchar_t kOpenQuickActionEventName[] = L"Local\\UClock_OpenQuickAction_Event_v1";
 
-// タイマー完了通知要求イベント（コアDLL -> ローダー: Windows 通知センターへ送出）
-constexpr wchar_t kTimerFinishedEventName[] = L"Local\\UClock_TimerFinished_Event_v1";
-
-// タイマーキャンセル確認ダイアログ表示要求イベント（コアDLL -> ローダー）
-constexpr wchar_t kConfirmCancelTimerEventName[] = L"Local\\UClock_ConfirmCancelTimer_Event_v1";
+// ローダー汎用コマンド通知イベント（コアDLL / サブコマンド -> ローダー）
+constexpr wchar_t kLoaderCommandEventName[] = L"Local\\UClock_LoaderCommand_Event_v1";
 
 // タイマーキャンセル確定通知イベント（ローダー -> コアDLL）
 constexpr wchar_t kCancelTimerEventName[] = L"Local\\UClock_CancelTimer_Event_v1";
@@ -52,23 +49,11 @@ constexpr wchar_t kCancelTimerEventName[] = L"Local\\UClock_CancelTimer_Event_v1
 // 操作ヒントツールチップ更新イベント（コアDLL -> ローダー）
 constexpr wchar_t kUpdateHintEventName[] = L"Local\\UClock_UpdateHint_Event_v1";
 
-// ショートカットキー実行要求イベント（コアDLL -> ローダー: SendInput を安全に送出）
-constexpr wchar_t kExecuteShortcutEventName[] = L"Local\\UClock_ExecuteShortcut_Event_v1";
-
-// カフェイン・モード（スリープ／画面消灯抑止）状態変更イベント（コアDLL -> ローダー）
-constexpr wchar_t kSetCaffeineStateEventName[] = L"Local\\UClock_SetCaffeineState_Event_v1";
-
-// 画面スポイト（カラーピッカー）開始要求イベント（コアDLL -> ローダー）
-constexpr wchar_t kStartEyedropperEventName[] = L"Local\\UClock_StartEyedropper_Event_v1";
-
 // 画面スポイト中のパレットスロット変更通知イベント（ローダー -> コアDLL）
 constexpr wchar_t kEyedropperSlotChangedEventName[] = L"Local\\UClock_EyedropperSlotChanged_Event_v1";
 
 // 画面スポイト取得完了通知イベント（ローダー -> コアDLL）
 constexpr wchar_t kEyedropperResultEventName[] = L"Local\\UClock_EyedropperResult_Event_v1";
-
-// 時計エリア要素名調査（サーチモード）開始要求イベント（コアDLL / --search -> ローダー）
-constexpr wchar_t kStartElementSearchEventName[] = L"Local\\UClock_StartElementSearch_Event_v1";
 
 // クリック座標の XAML 要素検査要求イベント（ローダー -> コアDLL）
 constexpr wchar_t kSearchElementAtPointEventName[] = L"Local\\UClock_SearchElementAtPoint_Event_v1";
@@ -80,7 +65,19 @@ constexpr wchar_t kSearchElementResultEventName[] = L"Local\\UClock_SearchElemen
 constexpr wchar_t kTouchpadWheelEventName[] = L"Local\\UClock_TouchpadWheel_Event_v1";
 
 // コアDLL ⇔ ローダー間の軽量状態受け渡し用共有メモリ
-constexpr wchar_t kSharedActionStateMapName[] = L"Local\\UClock_SharedActionState_v9";
+constexpr wchar_t kSharedActionStateMapName[] = L"Local\\UClock_SharedActionState_v10";
+
+enum class LoaderCommandKind : int32_t {
+    None = 0,
+    TimerFinished = 1,
+    ConfirmCancelTimer = 2,
+    ExecuteShortcut = 3,
+    SetCaffeineState = 4,
+    StartEyedropper = 5,
+    StartElementSearch = 6,
+};
+
+constexpr int kLoaderCommandQueueCapacity = 16;
 
 struct SharedActionState {
     int32_t finishedMinutes;
@@ -132,6 +129,59 @@ struct SharedActionState {
     int32_t hoverClockRight;
     int32_t hoverClockBottom;
     int32_t eyedropperRunning;  // 1=スポイト稼働中（タッチパッド監視の干渉防止）
+
+    // コアDLL / 外部コマンド -> ローダー汎用コマンドリングバッファ
+    volatile LONG loaderCmdWriteSeq;
+    volatile LONG loaderCmdReadSeq;
+    volatile LONG loaderCmdQueue[kLoaderCommandQueueCapacity];
 };
+
+inline void EnqueueCommandToView(SharedActionState* st, LoaderCommandKind kind) {
+    if (!st || kind == LoaderCommandKind::None) return;
+    const ULONG seq = static_cast<ULONG>(InterlockedIncrement(&st->loaderCmdWriteSeq) - 1);
+    const ULONG idx = seq & static_cast<ULONG>(kLoaderCommandQueueCapacity - 1);
+    InterlockedExchange(&st->loaderCmdQueue[idx], static_cast<LONG>(kind));
+}
+
+inline bool SignalLoaderCommandEvent() {
+    HANDLE hEvt = OpenEventW(EVENT_MODIFY_STATE, FALSE, kLoaderCommandEventName);
+    if (!hEvt) {
+        return false;
+    }
+    SetEvent(hEvt);
+    CloseHandle(hEvt);
+    return true;
+}
+
+inline bool SendLoaderCommand(LoaderCommandKind kind) {
+    if (kind == LoaderCommandKind::None) return false;
+    HANDLE hMap = OpenFileMappingW(FILE_MAP_WRITE, FALSE, kSharedActionStateMapName);
+    if (!hMap) {
+        return false;
+    }
+    bool enqueued = false;
+    void* view = MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, sizeof(SharedActionState));
+    if (view) {
+        EnqueueCommandToView(reinterpret_cast<SharedActionState*>(view), kind);
+        UnmapViewOfFile(view);
+        enqueued = true;
+    }
+    CloseHandle(hMap);
+    return enqueued && SignalLoaderCommandEvent();
+}
+
+inline bool PopLoaderCommand(SharedActionState* st, LoaderCommandKind& outKind) {
+    outKind = LoaderCommandKind::None;
+    if (!st) return false;
+    const LONG readSeq = st->loaderCmdReadSeq;
+    const ULONG idx = static_cast<ULONG>(readSeq) & static_cast<ULONG>(kLoaderCommandQueueCapacity - 1);
+    const LONG raw = InterlockedExchange(&st->loaderCmdQueue[idx], 0);
+    if (raw <= 0) {
+        return false;
+    }
+    st->loaderCmdReadSeq = readSeq + 1;
+    outKind = static_cast<LoaderCommandKind>(raw);
+    return true;
+}
 
 } // namespace uclock::ipc

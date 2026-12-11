@@ -235,7 +235,7 @@ struct SettingsWindowState {
     std::unordered_map<std::wstring, HFONT> comboFontCache;
 
     int Scale(int px) const {
-        return MulDiv(px, static_cast<int>(dpi), 96);
+        return MulDiv(px, static_cast<int>(dpi) * 115, 96 * 100);
     }
 
     ~SettingsWindowState() {
@@ -271,7 +271,7 @@ HFONT GetOrCreateComboItemFont(SettingsWindowState& state, const std::wstring& f
     }
 
     LOGFONTW lf{};
-    lf.lfHeight = -MulDiv(10, static_cast<int>(state.dpi), 72);
+    lf.lfHeight = -MulDiv(21, static_cast<int>(state.dpi), 144);
     lf.lfWeight = FW_NORMAL;
     lf.lfCharSet = DEFAULT_CHARSET;
     lf.lfQuality = CLEARTYPE_QUALITY;
@@ -544,11 +544,11 @@ void BuildChildControls(HWND hwnd, SettingsWindowState& state) {
     NONCLIENTMETRICSW ncm{};
     ncm.cbSize = sizeof(ncm);
     if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
-        ncm.lfMessageFont.lfHeight = -MulDiv(9, static_cast<int>(state.dpi), 72);
+        ncm.lfMessageFont.lfHeight = -MulDiv(21, static_cast<int>(state.dpi), 144);
         state.uiFont = CreateFontIndirectW(&ncm.lfMessageFont);
 
         LOGFONTW helpLf = ncm.lfMessageFont;
-        helpLf.lfHeight = -MulDiv(8, static_cast<int>(state.dpi), 72);
+        helpLf.lfHeight = -MulDiv(9, static_cast<int>(state.dpi), 72);
         state.helpFont = CreateFontIndirectW(&helpLf);
     } else {
         state.uiFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
@@ -734,7 +734,7 @@ void BuildChildControls(HWND hwnd, SettingsWindowState& state) {
     // 最下部の控えめなバージョン＆コピーライト表記
     y += btnH + S(10);
     CreateChild(
-        hwnd, state.hInstance, L"STATIC", L"UClock v1.2.0  \u00A9 2026 chiroru",
+        hwnd, state.hInstance, L"STATIC", L"UClock v1.2.1  \u00A9 2026 chiroru",
         SS_RIGHT | SS_NOPREFIX, 0,
         margin, y, contentW, S(18), kIdCopyrightText, state.helpFont);
 }
@@ -794,7 +794,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         if (mis && mis->CtlID == kIdFontFamilyCombo) {
             UINT dpi = state ? state->dpi : GetDpiForWindow(hwnd);
             if (dpi == 0) dpi = 96;
-            mis->itemHeight = static_cast<UINT>(MulDiv(24, static_cast<int>(dpi), 96));
+            mis->itemHeight = state
+                ? static_cast<UINT>(state->Scale(24))
+                : static_cast<UINT>(MulDiv(24, static_cast<int>(dpi) * 115, 96 * 100));
             return TRUE;
         }
         break;

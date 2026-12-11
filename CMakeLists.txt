@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(UClock VERSION 1.2.0 LANGUAGES C CXX)
+project(UClock VERSION 1.2.1 LANGUAGES C CXX)
 
 # Windows / MSVC 環境向け設定
 if(NOT WIN32)
@@ -71,7 +71,11 @@ add_library(UClockCore SHARED
     src/core/UClockTapSite.h
     src/core/UClockTapSite.cpp
     src/core/ClockVisualController.h
+    src/core/ClockVisualControllerHelpers.h
     src/core/ClockVisualController.cpp
+    src/core/ClockElementDiscovery.cpp
+    src/core/ClockQuickActions.cpp
+    src/core/ClockContextMenu.cpp
     src/core/ContextMenuHandler.h
     src/core/ContextMenuHandler.cpp
     src/core/UClockCore.def
@@ -104,6 +108,8 @@ add_executable(UClock WIN32
     src/loader/SettingsWindow.cpp
     src/loader/QuickActionWindow.h
     src/loader/QuickActionWindow.cpp
+    src/loader/ChargeCalibratorDialog.h
+    src/loader/ChargeCalibratorDialog.cpp
     src/loader/HintTooltipWindow.h
     src/loader/HintTooltipWindow.cpp
     src/loader/ShortcutExecutor.h
@@ -112,6 +118,8 @@ add_executable(UClock WIN32
     src/loader/EyedropperTool.cpp
     src/loader/ElementSearchTool.h
     src/loader/ElementSearchTool.cpp
+    src/loader/ScreenPickHelper.h
+    src/loader/ScreenPickHelper.cpp
     src/loader/TouchpadWatcher.h
     src/loader/TouchpadWatcher.cpp
     src/loader/ResourceIds.h
@@ -132,4 +140,5 @@ target_link_libraries(UClock PRIVATE
     advapi32
     psapi
     hid
+    msimg32
 )
