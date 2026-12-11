@@ -734,7 +734,7 @@ void BuildChildControls(HWND hwnd, SettingsWindowState& state) {
     // 最下部の控えめなバージョン＆コピーライト表記
     y += btnH + S(10);
     CreateChild(
-        hwnd, state.hInstance, L"STATIC", L"UClock v1.1.0  \u00A9 2026 chiroru",
+        hwnd, state.hInstance, L"STATIC", L"UClock v1.2.0  \u00A9 2026 chiroru",
         SS_RIGHT | SS_NOPREFIX, 0,
         margin, y, contentW, S(18), kIdCopyrightText, state.helpFont);
 }

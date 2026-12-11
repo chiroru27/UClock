@@ -48,6 +48,7 @@ struct ContextMenuCallbacks {
     std::function<void(int)> onCopyPaletteColor;
     std::function<void()> onOpenConfig;
     std::function<void()> onReloadConfig;
+    std::function<void()> onSearchClockElement;
     std::function<void(int)> onCopySnippet;
     std::function<void(bool)> onToggleStartup;
     std::function<void()> onExit;

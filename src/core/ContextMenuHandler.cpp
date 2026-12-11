@@ -18,6 +18,7 @@ constexpr UINT kCmdToggleStartup = 1007;
 constexpr UINT kCmdExit = 1008;
 constexpr UINT kCmdExtractColorSlot1 = 1009;
 constexpr UINT kCmdExecuteShortcut = 1010;
+constexpr UINT kCmdSearchClockElement = 1011;
 
 // タイマー開始サブメニュー（ID = kCmdStartTimerBase + 分数）
 constexpr UINT kCmdStartTimerBase = 1100;
@@ -107,6 +108,7 @@ HMENU BuildPopupMenu(bool showAdvanced, const ContextMenuCallbacks& callbacks) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kCmdOpenConfig, L"設定ファイルを開く (uclock.ini)");
         AppendMenuW(menu, MF_STRING, kCmdReloadConfig, L"設定を再読み込み");
+        AppendMenuW(menu, MF_STRING, kCmdSearchClockElement, L"時計エリアの要素名を調べる");
     }
 
     const bool hasAnyActionItem =
@@ -335,6 +337,9 @@ void ContextMenuHandler::Show(POINT screenPt, const ContextMenuCallbacks& callba
         break;
     case kCmdReloadConfig:
         if (callbacks.onReloadConfig) callbacks.onReloadConfig();
+        break;
+    case kCmdSearchClockElement:
+        if (callbacks.onSearchClockElement) callbacks.onSearchClockElement();
         break;
     case kCmdDisableCaffeine:
         if (callbacks.onDisableCaffeine) callbacks.onDisableCaffeine();

@@ -40,8 +40,8 @@ public:
         uint32_t rgb24,
         const std::wstring& hexText)>;
 
-    // スポイトモードを非同期スレッドで開始する（すでに実行中なら何もしない）
-    static void StartAsync(
+    // スポイトモードを非同期スレッドで開始する（すでに実行中なら false を返し何もしない）
+    static bool StartAsync(
         HINSTANCE hInstance,
         const EyedropperStartParams& params,
         SlotChangedCallback onSlotChanged,
@@ -49,6 +49,9 @@ public:
 
     // 実行中のスポイトがあれば安全にキャンセルして終了を待つ
     static void CancelIfActive();
+
+    // ローダー側タッチパッド監視からの 2 本指スクロール delta を稼働中スポイトへ転送する
+    static void PostTouchpadWheel(int delta);
 };
 
 } // namespace uclock::loader

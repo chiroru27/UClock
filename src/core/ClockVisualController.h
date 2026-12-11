@@ -34,6 +34,14 @@
 
 namespace uclock::core {
 
+struct ElementSearchResult {
+    bool found = false;
+    std::wstring targetValue; // uclock.ini の TargetElementName へ記録する推奨識別子
+    std::wstring elementName; // 検出された XAML 要素名 (Name)
+    std::wstring elementType; // 検出された XAML 型名
+    std::wstring sampleText;  // 現在の表示テキスト
+};
+
 // XAML タスクバー時計の検出・書式描画・クリップ解除・イベント管理・原状回復を担うコントローラ
 class ClockVisualController : public std::enable_shared_from_this<ClockVisualController> {
 public:
@@ -51,7 +59,11 @@ public:
     void OnElementRemoved(InstanceHandle handle);
 
     // AdviseVisualTreeChange が他ツール (TranslucentTB 等) と競合した際の直接探索フォールバック
+    // 要素名で一致しない場合は現在時刻テキスト一致による自動検出も行う
     bool AttachViaDiagnosticsFallback(IXamlDiagnostics* diag);
+
+    // クリックしたスクリーン座標の XAML 要素を UI スレッド上のビジュアルツリー走査で調べる（時計エリア要素名調査用）
+    bool SearchClockElementAtPoint(IXamlDiagnostics* diag, POINT screenPt, ElementSearchResult& outResult);
 
     // 1 つ以上の時計要素へアタッチ済みか確認
     bool HasBindings() const;
@@ -73,6 +85,9 @@ public:
 
     // 全ての変更を XAML UI スレッド上で元に戻してタイマー・イベントを停止
     void ShutdownAndRestore();
+
+    // ローダー側高精度タッチパッド監視からの 2 本指スクロール delta を受信
+    void NotifyTouchpadWheel(int delta);
 
 private:
     // 親コンテナの元スタイル保存用（終了時に原状回復する）
@@ -128,6 +143,7 @@ private:
         ChargeKind activeChargeKind = ChargeKind::None;
         int chargeDelta = 0;
         bool chargeLockedUntilExit = false; // 発火後、PointerExited まで連続誤爆を防止
+        int chargeLockedDir = 0;            // 連続発動防止ロックの対象方向 (+1/-1/0)
         bool chargeBurstActive = false;
         ChargeKind burstChargeKind = ChargeKind::None;
         bool burstCaffeineTurnedOn = false;
@@ -155,6 +171,11 @@ private:
         bool pointerOverClock = false;
         bool suppressNextLeftUp = false;
         std::wstring lastSentHintText;
+        std::chrono::steady_clock::time_point lastXamlWheelTime{};
+        int pendingTouchpadDelta = 0;
+        bool touchpadDispatchPending = false;
+        int originStopBlockedDir = 0; // 逆スクロールで原点へ戻った直後に突き抜けを止める方向 (+1/-1/0)
+        std::chrono::steady_clock::time_point originStopUntil{};
     };
 
     // 監視対象となる時計インスタンス（マルチモニターの複数タスクバーにも対応）
@@ -195,6 +216,8 @@ private:
         std::chrono::steady_clock::time_point lastTaskbarHeightCheck{};
         double displayedChargeScale = 0.38;
         bool chargeOverlayWasVisible = false;
+        bool hasCachedBurstAccent = false;
+        winrt::Windows::UI::Color cachedBurstAccent{ 255, 0, 120, 212 };
 
         // スクロール操作中に一時退避する Windows 標準ツールチップ
         struct SuppressedNativeToolTip {
@@ -250,6 +273,7 @@ private:
     };
 
     bool IsCandidateClockElement(const std::wstring& typeName, const std::wstring& elementName) const;
+    void RecordObservedSeed(const winrt::Windows::UI::Xaml::FrameworkElement& fe);
     void TryAttachElementOnUiThread(
         const winrt::Windows::UI::Xaml::FrameworkElement& element,
         InstanceHandle handle);
@@ -259,6 +283,8 @@ private:
     void ScanSubtreeForClockOnUiThread(
         const winrt::Windows::UI::Xaml::DependencyObject& node,
         bool dumpTree);
+    void ScanSubtreeByCurrentTimeOnUiThread(
+        const winrt::Windows::UI::Xaml::DependencyObject& node);
     void ApplyStyleAndText(ClockBinding& binding, const UClockConfig& cfg);
     void UpdateClockTextOnly(ClockBinding& binding, const UClockConfig& cfg);
     void RefreshAllBindingsOnUiThread();
@@ -274,6 +300,7 @@ private:
     void HandlePointerEntered();
     void HandlePointerExited();
     static LRESULT CALLBACK UiThreadMouseHookProc(int nCode, WPARAM wParam, LPARAM lParam);
+    bool TryHandleUiThreadMouseWheel(int delta);
     bool TryConsumeLeftMouseDown();
     bool TryConsumeLeftMouseUp();
     void HandleDoubleTapped(const UClockConfig& cfg);
@@ -286,6 +313,13 @@ private:
         winrt::Windows::Foundation::Point localPos,
         bool hasLocalPos);
 
+    struct ObservedXamlSeed {
+        winrt::Windows::UI::Core::CoreDispatcher dispatcher{ nullptr };
+        winrt::weak_ref<winrt::Windows::UI::Xaml::FrameworkElement> element;
+        void* dispatcherKey = nullptr;
+        void* elementKey = nullptr;
+    };
+
     HMODULE m_dllModule = nullptr;
     std::wstring m_iniPath;
 
@@ -293,6 +327,7 @@ private:
     UClockConfig m_config;
     QuickActionRuntime m_qa;
     std::vector<std::shared_ptr<ClockBinding>> m_bindings;
+    std::vector<ObservedXamlSeed> m_observedSeeds;
     std::atomic<bool> m_shuttingDown{ false };
 };
 

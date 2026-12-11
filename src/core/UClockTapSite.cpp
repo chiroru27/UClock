@@ -4,6 +4,8 @@
 #include "common/IpcProtocol.h"
 #include "common/Logger.h"
 
+#include <cwchar>
+#include <iterator>
 #include <sstream>
 
 namespace uclock::core {
@@ -175,6 +177,16 @@ void UClockTapSite::StartWorkerThread() {
 }
 
 void UClockTapSite::WorkerThreadMain() {
+    struct ComScope {
+        HRESULT hr = E_FAIL;
+        ComScope() : hr(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
+        ~ComScope() {
+            if (SUCCEEDED(hr)) {
+                CoUninitialize();
+            }
+        }
+    } comScope;
+
     std::shared_ptr<ClockVisualController> controller;
     winrt::com_ptr<IXamlDiagnostics> diag;
     winrt::com_ptr<IVisualTreeService> treeService;
@@ -199,6 +211,21 @@ void UClockTapSite::WorkerThreadMain() {
             Logger::Warn(
                 L"AdviseVisualTreeChange の登録に失敗しました (hr=" + FormatHr(adviseHr) +
                 L")。他ツール (TranslucentTB 等) との競合回避のため直接探索へフォールバックします。");
+        }
+    }
+
+    // 第 1 ルート成功直後に時計が 1 件も検出されない場合（OS 更新による要素名変更等）は
+    // 少し待ってから直接探索＋現在時刻テキスト自動検出へ自動フォールバックする
+    if (ready && controller && diag) {
+        for (int waitIdx = 0; waitIdx < 15 && !m_stopMonitor.load(); ++waitIdx) {
+            if (controller->HasBindings()) {
+                break;
+            }
+            Sleep(100);
+        }
+        if (!controller->HasBindings() && !m_stopMonitor.load()) {
+            Logger::Warn(L"通常監視で時計要素が見つからなかったため、自動検出フォールバックを試行します。");
+            controller->AttachViaDiagnosticsFallback(diag.get());
         }
     }
 
@@ -235,8 +262,12 @@ void UClockTapSite::IpcMonitorLoop() {
     HANDLE hCancelTimer = CreateEventW(nullptr, FALSE, FALSE, ipc::kCancelTimerEventName);
     HANDLE hEyedropperSlotChanged = CreateEventW(nullptr, FALSE, FALSE, ipc::kEyedropperSlotChangedEventName);
     HANDLE hEyedropperResult = CreateEventW(nullptr, FALSE, FALSE, ipc::kEyedropperResultEventName);
+    HANDLE hSearchElement = CreateEventW(nullptr, FALSE, FALSE, ipc::kSearchElementAtPointEventName);
+    HANDLE hTouchpadWheel = CreateEventW(nullptr, FALSE, FALSE, ipc::kTouchpadWheelEventName);
 
-    if (!hShutdown || !hReload || !hCancelTimer || !hEyedropperSlotChanged || !hEyedropperResult) {
+    if (!hShutdown || !hReload || !hCancelTimer || !hEyedropperSlotChanged || !hEyedropperResult || !hSearchElement || !hTouchpadWheel) {
+        if (hTouchpadWheel) CloseHandle(hTouchpadWheel);
+        if (hSearchElement) CloseHandle(hSearchElement);
         if (hEyedropperResult) CloseHandle(hEyedropperResult);
         if (hEyedropperSlotChanged) CloseHandle(hEyedropperSlotChanged);
         if (hCancelTimer) CloseHandle(hCancelTimer);
@@ -245,9 +276,37 @@ void UClockTapSite::IpcMonitorLoop() {
         return;
     }
 
-    HANDLE handles[5] = { hShutdown, hReload, hCancelTimer, hEyedropperSlotChanged, hEyedropperResult };
+    HANDLE hSharedMap = nullptr;
+    ipc::SharedActionState* sharedView = nullptr;
+    auto ensureSharedView = [&]() -> ipc::SharedActionState* {
+        if (sharedView) {
+            return sharedView;
+        }
+        hSharedMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, ipc::kSharedActionStateMapName);
+        if (!hSharedMap) {
+            return nullptr;
+        }
+        void* view = MapViewOfFile(hSharedMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ipc::SharedActionState));
+        if (!view) {
+            CloseHandle(hSharedMap);
+            hSharedMap = nullptr;
+            return nullptr;
+        }
+        sharedView = reinterpret_cast<ipc::SharedActionState*>(view);
+        return sharedView;
+    };
+
+    HANDLE handles[7] = {
+        hShutdown,
+        hReload,
+        hCancelTimer,
+        hEyedropperSlotChanged,
+        hEyedropperResult,
+        hSearchElement,
+        hTouchpadWheel
+    };
     while (!m_stopMonitor.load()) {
-        const DWORD res = WaitForMultipleObjects(5, handles, FALSE, 500);
+        const DWORD res = WaitForMultipleObjects(7, handles, FALSE, 500);
         if (res == WAIT_OBJECT_0) {
             Logger::Info(L"終了イベントを受信しました。時計を標準状態へ復元します。");
             ShutdownAndRestore();
@@ -255,12 +314,17 @@ void UClockTapSite::IpcMonitorLoop() {
         } else if (res == WAIT_OBJECT_0 + 1) {
             Logger::Info(L"設定再読み込みイベントを受信しました。");
             std::shared_ptr<ClockVisualController> controller;
+            winrt::com_ptr<IXamlDiagnostics> diag;
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 controller = m_controller;
+                diag = m_xamlDiagnostics;
             }
             if (controller) {
                 controller->RequestReloadConfig();
+                if (!controller->HasBindings() && diag) {
+                    controller->AttachViaDiagnosticsFallback(diag.get());
+                }
             }
         } else if (res == WAIT_OBJECT_0 + 2) {
             Logger::Info(L"タイマーキャンセル確定イベントを受信しました。");
@@ -274,15 +338,8 @@ void UClockTapSite::IpcMonitorLoop() {
             }
         } else if (res == WAIT_OBJECT_0 + 3) {
             int activeSlot = 0;
-            HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, ipc::kSharedActionStateMapName);
-            if (hMap) {
-                const void* view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(ipc::SharedActionState));
-                if (view) {
-                    const auto* st = reinterpret_cast<const ipc::SharedActionState*>(view);
-                    activeSlot = st->eyedropperActiveSlot;
-                    UnmapViewOfFile(view);
-                }
-                CloseHandle(hMap);
+            if (auto* st = ensureSharedView()) {
+                activeSlot = st->eyedropperActiveSlot;
             }
             std::shared_ptr<ClockVisualController> controller;
             {
@@ -297,18 +354,12 @@ void UClockTapSite::IpcMonitorLoop() {
             int resultSlot = 0;
             uint32_t rgb24 = 0;
             std::wstring hexText;
-            HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, ipc::kSharedActionStateMapName);
-            if (hMap) {
-                const void* view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(ipc::SharedActionState));
-                if (view) {
-                    const auto* st = reinterpret_cast<const ipc::SharedActionState*>(view);
-                    resultMode = st->eyedropperResultMode;
-                    resultSlot = st->eyedropperResultSlot;
-                    rgb24 = st->pickedColorRgb;
-                    hexText = st->pickedColorHex;
-                    UnmapViewOfFile(view);
-                }
-                CloseHandle(hMap);
+            if (auto* st = ensureSharedView()) {
+                resultMode = st->eyedropperResultMode;
+                resultSlot = st->eyedropperResultSlot;
+                rgb24 = st->pickedColorRgb;
+                const size_t hexLen = wcsnlen(st->pickedColorHex, std::size(st->pickedColorHex));
+                hexText.assign(st->pickedColorHex, hexLen);
             }
             std::shared_ptr<ClockVisualController> controller;
             {
@@ -318,9 +369,64 @@ void UClockTapSite::IpcMonitorLoop() {
             if (controller) {
                 controller->NotifyEyedropperResult(resultMode, resultSlot, rgb24, hexText);
             }
+        } else if (res == WAIT_OBJECT_0 + 5) {
+            POINT clickPt{};
+            if (auto* st = ensureSharedView()) {
+                clickPt.x = st->searchClickX;
+                clickPt.y = st->searchClickY;
+            }
+
+            std::shared_ptr<ClockVisualController> controller;
+            winrt::com_ptr<IXamlDiagnostics> diag;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                controller = m_controller;
+                diag = m_xamlDiagnostics;
+            }
+
+            ElementSearchResult sr;
+            if (controller && diag) {
+                controller->SearchClockElementAtPoint(diag.get(), clickPt, sr);
+            }
+
+            if (auto* st = ensureSharedView()) {
+                st->searchFound = sr.found ? 1 : 0;
+                wcsncpy_s(st->searchTargetValue, sr.targetValue.c_str(), _TRUNCATE);
+                wcsncpy_s(st->searchElementName, sr.elementName.c_str(), _TRUNCATE);
+                wcsncpy_s(st->searchElementType, sr.elementType.c_str(), _TRUNCATE);
+                wcsncpy_s(st->searchSampleText, sr.sampleText.c_str(), _TRUNCATE);
+            }
+            SignalNamedEvent(ipc::kSearchElementResultEventName);
+        } else if (res == WAIT_OBJECT_0 + 6) {
+            int delta = 0;
+            if (auto* st = ensureSharedView()) {
+                delta = static_cast<int>(
+                    InterlockedExchange(reinterpret_cast<volatile LONG*>(&st->touchpadWheelDelta), 0));
+            }
+            if (delta != 0) {
+                std::shared_ptr<ClockVisualController> controller;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    controller = m_controller;
+                }
+                if (controller) {
+                    controller->NotifyTouchpadWheel(delta);
+                }
+            }
         }
     }
 
+    if (sharedView) {
+        UnmapViewOfFile(sharedView);
+        sharedView = nullptr;
+    }
+    if (hSharedMap) {
+        CloseHandle(hSharedMap);
+        hSharedMap = nullptr;
+    }
+
+    CloseHandle(hTouchpadWheel);
+    CloseHandle(hSearchElement);
     CloseHandle(hEyedropperResult);
     CloseHandle(hEyedropperSlotChanged);
     CloseHandle(hCancelTimer);

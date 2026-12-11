@@ -29,6 +29,8 @@ constexpr wchar_t kQuickActionWndClass[] = L"UClock_QuickActionWindow_v5";
 constexpr wchar_t kCalibratorWndClass[] = L"UClock_ChargeCalibratorDialog_v1";
 constexpr UINT_PTR kSnippetPreviewTimerId = 1;
 constexpr UINT kSnippetPreviewTimerMs = 500;
+constexpr UINT_PTR kPaletteCopyFeedbackTimerId = 2;
+constexpr UINT kMsgReloadPalette = WM_APP + 20;
 constexpr int kTabCount = 6;
 
 // コントロール ID
@@ -74,6 +76,7 @@ constexpr int kIdMenuShowCaffeineCheck = 3402;
 constexpr int kIdPaletteSwatchBase = 3510; // 3510..3514
 constexpr int kIdPaletteHexBase = 3520;    // 3520..3524
 constexpr int kIdPaletteClearBase = 3530;  // 3530..3534
+constexpr int kIdPaletteCopyBase = 3535;   // 3535..3539
 constexpr int kIdEyedropperAutoCopyCheck = 3540;
 constexpr int kIdMenuShowEyedropperCheck = 3541;
 constexpr int kIdPaletteClearAllBtn = 3542;
@@ -168,6 +171,31 @@ constexpr int kWheelSteps[] = { 1, 5, 10 };
 std::mutex g_qaWindowMutex;
 HWND g_qaActiveHwnd = nullptr;
 std::thread g_qaUiThread;
+
+bool CopyUnicodeToClipboard(HWND owner, const std::wstring& text) {
+    if (text.empty() || !OpenClipboard(owner)) {
+        return false;
+    }
+    EmptyClipboard();
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!hMem) {
+        CloseClipboard();
+        return false;
+    }
+    void* dst = GlobalLock(hMem);
+    if (dst) {
+        std::memcpy(dst, text.c_str(), bytes);
+        GlobalUnlock(hMem);
+    }
+    if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
+        GlobalFree(hMem);
+        CloseClipboard();
+        return false;
+    }
+    CloseClipboard();
+    return true;
+}
 
 std::wstring GetControlText(HWND hwnd, int controlId) {
     HWND ctrl = GetDlgItem(hwnd, controlId);
@@ -685,6 +713,7 @@ struct QuickActionState {
 
     // 絵の具パレット 5 スロット状態
     std::array<std::wstring, kColorPaletteSlots> paletteHex{};
+    int copiedPaletteFeedbackIdx = -1;
 
     // アクセントカラー状態
     COLORREF customAccentColor = RGB(0, 120, 212);
@@ -737,6 +766,11 @@ void UpdatePaletteUi(HWND hwnd, const QuickActionState& state) {
         const std::wstring& hex = state.paletteHex[static_cast<size_t>(i)];
         const bool hasColor = !hex.empty();
         SetWindowTextW(GetDlgItem(hwnd, kIdPaletteHexBase + i), hasColor ? hex.c_str() : L"未登録");
+        HWND copyBtn = GetDlgItem(hwnd, kIdPaletteCopyBase + i);
+        if (copyBtn) {
+            EnableWindow(copyBtn, hasColor ? TRUE : FALSE);
+            SetWindowTextW(copyBtn, (hasColor && state.copiedPaletteFeedbackIdx == i) ? L"完了" : L"コピー");
+        }
         HWND clearBtn = GetDlgItem(hwnd, kIdPaletteClearBase + i);
         if (clearBtn) {
             EnableWindow(clearBtn, hasColor ? TRUE : FALSE);
@@ -1490,18 +1524,21 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
 
         AddToTab(5, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"カラーパレット（5色・丸をクリックして色を変更）",
-            BS_GROUPBOX, 0, gx, y, gw, S(128), 0, state.uiFont));
+            BS_GROUPBOX, 0, gx, y, gw, S(138), 0, state.uiFont));
 
         const int innerW = gw - S(28);
         const int colW = innerW / kColorPaletteSlots;
         const int orbSz = S(34);
-        const int orbY = y + S(24);
+        const int orbY = y + S(22);
         const int hexY = orbY + orbSz + S(4);
-        const int clrY = hexY + S(18);
+        const int copyY = hexY + S(18);
+        const int clrY = copyY + S(25);
+        const int btnW = S(50);
 
         for (int i = 0; i < kColorPaletteSlots; ++i) {
             const int cellX = ix + i * colW;
             const int orbX = cellX + (colW - orbSz) / 2;
+            const int btnX = cellX + (colW - btnW) / 2;
 
             AddToTab(5, CreateChild(
                 hwnd, state.hInstance, L"STATIC", L"",
@@ -1513,14 +1550,18 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
                 SS_CENTER, 0,
                 cellX, hexY, colW, S(16), kIdPaletteHexBase + i, state.helpFont));
 
-            const int clrW = S(50);
+            AddToTab(5, CreateChild(
+                hwnd, state.hInstance, L"BUTTON", L"コピー",
+                BS_PUSHBUTTON | WS_TABSTOP, 0,
+                btnX, copyY, btnW, S(21), kIdPaletteCopyBase + i, state.helpFont));
+
             AddToTab(5, CreateChild(
                 hwnd, state.hInstance, L"BUTTON", L"クリア",
                 BS_PUSHBUTTON | WS_TABSTOP, 0,
-                cellX + (colW - clrW) / 2, clrY, clrW, S(21), kIdPaletteClearBase + i, state.helpFont));
+                btnX, clrY, btnW, S(21), kIdPaletteClearBase + i, state.helpFont));
         }
 
-        y += S(136);
+        y += S(146);
 
         AddToTab(5, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
@@ -1581,7 +1622,7 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         rightEnd - btnW * 3 - btnGap * 2, btnY, btnW, btnH, IDOK, state.uiFont);
 
     CreateChild(
-        hwnd, state.hInstance, L"STATIC", L"UClock v1.1.0  \u00A9 2026 chiroru",
+        hwnd, state.hInstance, L"STATIC", L"UClock v1.2.0  \u00A9 2026 chiroru",
         SS_RIGHT | SS_NOPREFIX, 0,
         margin, btnY + btnH + S(8), contentW, S(18), kIdCopyrightText, state.helpFont);
 }
@@ -1669,7 +1710,23 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             UpdateSnippetPreview(hwnd, *state);
             return 0;
         }
+        if (state && wParam == kPaletteCopyFeedbackTimerId) {
+            KillTimer(hwnd, kPaletteCopyFeedbackTimerId);
+            state->copiedPaletteFeedbackIdx = -1;
+            UpdatePaletteUi(hwnd, *state);
+            return 0;
+        }
         break;
+
+    case kMsgReloadPalette:
+        if (state) {
+            KillTimer(hwnd, kPaletteCopyFeedbackTimerId);
+            const UClockConfig latestCfg = ConfigManager::Load(state->iniPath);
+            state->paletteHex = latestCfg.colorPalette;
+            state->copiedPaletteFeedbackIdx = -1;
+            UpdatePaletteUi(hwnd, *state);
+        }
+        return 0;
 
     case WM_DRAWITEM: {
         auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
@@ -1880,15 +1937,32 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             OpenPaletteSlotColorPicker(hwnd, *state, id - kIdPaletteSwatchBase);
             return 0;
         }
+        // パレット個別コピー
+        if (id >= kIdPaletteCopyBase && id < kIdPaletteCopyBase + kColorPaletteSlots && code == BN_CLICKED) {
+            const int idx = id - kIdPaletteCopyBase;
+            const std::wstring& hex = state->paletteHex[static_cast<size_t>(idx)];
+            if (!hex.empty() && CopyUnicodeToClipboard(hwnd, hex)) {
+                state->copiedPaletteFeedbackIdx = idx;
+                UpdatePaletteUi(hwnd, *state);
+                SetTimer(hwnd, kPaletteCopyFeedbackTimerId, 1000, nullptr);
+            }
+            return 0;
+        }
         // パレット個別クリア
         if (id >= kIdPaletteClearBase && id < kIdPaletteClearBase + kColorPaletteSlots && code == BN_CLICKED) {
             const int idx = id - kIdPaletteClearBase;
             state->paletteHex[static_cast<size_t>(idx)].clear();
+            if (state->copiedPaletteFeedbackIdx == idx) {
+                KillTimer(hwnd, kPaletteCopyFeedbackTimerId);
+                state->copiedPaletteFeedbackIdx = -1;
+            }
             UpdatePaletteUi(hwnd, *state);
             return 0;
         }
         // パレット全クリア
         if (id == kIdPaletteClearAllBtn && code == BN_CLICKED) {
+            KillTimer(hwnd, kPaletteCopyFeedbackTimerId);
+            state->copiedPaletteFeedbackIdx = -1;
             for (auto& hex : state->paletteHex) {
                 hex.clear();
             }
@@ -1960,6 +2034,7 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
     case WM_DESTROY:
         KillTimer(hwnd, kSnippetPreviewTimerId);
+        KillTimer(hwnd, kPaletteCopyFeedbackTimerId);
         {
             std::lock_guard<std::mutex> lock(g_qaWindowMutex);
             if (g_qaActiveHwnd == hwnd) {
@@ -2073,6 +2148,17 @@ void QuickActionWindow::OpenOrActivate(
         hInstance,
         iniPath,
         std::move(onConfigSaved));
+}
+
+void QuickActionWindow::NotifyPaletteUpdated() {
+    HWND target = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_qaWindowMutex);
+        target = g_qaActiveHwnd;
+    }
+    if (target && IsWindow(target)) {
+        PostMessageW(target, kMsgReloadPalette, 0, 0);
+    }
 }
 
 void QuickActionWindow::CloseIfOpen() {

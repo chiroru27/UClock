@@ -9,6 +9,10 @@
 #include <mutex>
 #include <thread>
 
+#ifndef WM_POINTERWHEEL
+#define WM_POINTERWHEEL 0x024E
+#endif
+
 namespace uclock::loader {
 
 namespace {
@@ -21,9 +25,11 @@ constexpr UINT kMsgEyedropperMove = WM_APP + 1;
 constexpr UINT kMsgEyedropperWheel = WM_APP + 2;
 constexpr UINT kMsgEyedropperLeftClick = WM_APP + 3;
 constexpr UINT kMsgEyedropperCancel = WM_APP + 4;
+constexpr UINT kMsgEyedropperTouchpadWheel = WM_APP + 5;
 
 std::mutex g_eyeMutex;
 std::atomic<bool> g_eyeActive{ false };
+std::atomic<bool> g_eyeCancelRequested{ false };
 std::atomic<HWND> g_eyeHookTargetHwnd{ nullptr };
 std::atomic<bool> g_eyeHookFinished{ false };
 std::atomic<int> g_eyeSwallowButtonUp{ 0 }; // 1=LBUTTONUP, 2=RBUTTONUP, 3=MBUTTONUP
@@ -145,6 +151,7 @@ struct EyedropperSession {
     EyedropperStartParams params;
     EyedropperTool::SlotChangedCallback onSlotChanged;
     int wheelDeltaAccum = 0;
+    ULONGLONG lastDirectWheelTick = 0;
 
     int vx = 0;
     int vy = 0;
@@ -474,7 +481,13 @@ void HandleEyedropperWheel(HWND hwnd, EyedropperSession* sess, int delta) {
     const int forwardDir = (sess->params.wheelEnterDir != 0) ? sess->params.wheelEnterDir : -1;
     const int dir = (delta > 0) ? 1 : -1;
     const bool sameDir = (dir == forwardDir);
-    sess->wheelDeltaAccum += sameDir ? std::abs(delta) : -std::abs(delta);
+    const int signedDelta = sameDir ? std::abs(delta) : -std::abs(delta);
+    // 高精度タッチパッドでスクロール方向を反転させた場合は前の累積をリセットする
+    if ((sess->wheelDeltaAccum > 0 && signedDelta < 0) ||
+        (sess->wheelDeltaAccum < 0 && signedDelta > 0)) {
+        sess->wheelDeltaAccum = 0;
+    }
+    sess->wheelDeltaAccum += signedDelta;
 
     int slot = sess->CurrentSlot();
     bool slotChanged = false;
@@ -558,11 +571,23 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     case kMsgEyedropperWheel:
+        if (sess) sess->lastDirectWheelTick = GetTickCount64();
         HandleEyedropperWheel(hwnd, sess, static_cast<int>(static_cast<intptr_t>(wParam)));
         return 0;
 
     case WM_MOUSEWHEEL:
+    case WM_POINTERWHEEL:
+        if (sess) sess->lastDirectWheelTick = GetTickCount64();
         HandleEyedropperWheel(hwnd, sess, GET_WHEEL_DELTA_WPARAM(wParam));
+        return 0;
+
+    case kMsgEyedropperTouchpadWheel:
+        if (sess && !sess->finished) {
+            const ULONGLONG nowTick = GetTickCount64();
+            if (sess->lastDirectWheelTick == 0 || (nowTick - sess->lastDirectWheelTick) >= 100) {
+                HandleEyedropperWheel(hwnd, sess, static_cast<int>(static_cast<intptr_t>(wParam)));
+            }
+        }
         return 0;
 
     case kMsgEyedropperLeftClick:
@@ -714,27 +739,32 @@ void RunEyedropperThread(
             std::lock_guard<std::mutex> lock(g_eyeMutex);
             g_eyeOverlayHwnd = overlay;
         }
-        g_eyeHookFinished.store(false);
-        g_eyeSwallowButtonUp.store(0);
-        g_eyeHookTargetHwnd.store(overlay);
+        if (g_eyeCancelRequested.load()) {
+            // 起動直後にキャンセルが要求された場合はフックやメッセージループに入らず破棄する
+            DestroyWindow(overlay);
+        } else {
+            g_eyeHookFinished.store(false);
+            g_eyeSwallowButtonUp.store(0);
+            g_eyeHookTargetHwnd.store(overlay);
 
-        HHOOK mouseHook = SetWindowsHookExW(WH_MOUSE_LL, EyedropperLowLevelMouseProc, hInstance, 0);
-        HHOOK keyHook = SetWindowsHookExW(WH_KEYBOARD_LL, EyedropperLowLevelKeyboardProc, hInstance, 0);
+            HHOOK mouseHook = SetWindowsHookExW(WH_MOUSE_LL, EyedropperLowLevelMouseProc, hInstance, 0);
+            HHOOK keyHook = SetWindowsHookExW(WH_KEYBOARD_LL, EyedropperLowLevelKeyboardProc, hInstance, 0);
 
-        ShowWindow(overlay, SW_SHOWNOACTIVATE);
-        sess.UpdatePreviewAtPoint(initPt);
+            ShowWindow(overlay, SW_SHOWNOACTIVATE);
+            sess.UpdatePreviewAtPoint(initPt);
 
-        MSG msg{};
-        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            MSG msg{};
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            g_eyeHookTargetHwnd.store(nullptr);
+            g_eyeHookFinished.store(false);
+            g_eyeSwallowButtonUp.store(0);
+            if (keyHook) UnhookWindowsHookEx(keyHook);
+            if (mouseHook) UnhookWindowsHookEx(mouseHook);
         }
-
-        g_eyeHookTargetHwnd.store(nullptr);
-        g_eyeHookFinished.store(false);
-        g_eyeSwallowButtonUp.store(0);
-        if (keyHook) UnhookWindowsHookEx(keyHook);
-        if (mouseHook) UnhookWindowsHookEx(mouseHook);
 
         {
             std::lock_guard<std::mutex> lock(g_eyeMutex);
@@ -766,29 +796,32 @@ void RunEyedropperThread(
 
 } // namespace
 
-void EyedropperTool::StartAsync(
+bool EyedropperTool::StartAsync(
     HINSTANCE hInstance,
     const EyedropperStartParams& params,
     SlotChangedCallback onSlotChanged,
     ResultCallback onFinished) {
     bool expected = false;
     if (!g_eyeActive.compare_exchange_strong(expected, true)) {
-        return;
+        return false;
     }
 
     std::lock_guard<std::mutex> lock(g_eyeMutex);
     if (g_eyeThread.joinable()) {
         g_eyeThread.join();
     }
+    g_eyeCancelRequested.store(false);
     g_eyeThread = std::thread(
         RunEyedropperThread,
         hInstance,
         params,
         std::move(onSlotChanged),
         std::move(onFinished));
+    return true;
 }
 
 void EyedropperTool::CancelIfActive() {
+    g_eyeCancelRequested.store(true);
     HWND target = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_eyeMutex);
@@ -809,6 +842,20 @@ void EyedropperTool::CancelIfActive() {
         th.join();
     }
     g_eyeActive.store(false);
+}
+
+void EyedropperTool::PostTouchpadWheel(int delta) {
+    if (delta == 0 || !g_eyeActive.load() || g_eyeHookFinished.load()) {
+        return;
+    }
+    HWND target = g_eyeHookTargetHwnd.load();
+    if (target && IsWindow(target)) {
+        PostMessageW(
+            target,
+            kMsgEyedropperTouchpadWheel,
+            static_cast<WPARAM>(static_cast<intptr_t>(delta)),
+            0);
+    }
 }
 
 } // namespace uclock::loader

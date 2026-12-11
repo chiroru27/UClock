@@ -1,12 +1,14 @@
 #include "common/Config.h"
 #include "common/IpcProtocol.h"
 #include "common/Logger.h"
+#include "loader/ElementSearchTool.h"
 #include "loader/EyedropperTool.h"
 #include "loader/HintTooltipWindow.h"
 #include "loader/QuickActionWindow.h"
 #include "loader/ResourceIds.h"
 #include "loader/SettingsWindow.h"
 #include "loader/ShortcutExecutor.h"
+#include "loader/TouchpadWatcher.h"
 #include "loader/XamlInjector.h"
 
 #include <windows.h>
@@ -69,6 +71,17 @@ int SendOpenQuickActionSignal() {
     return 0;
 }
 
+// 既存インスタンスへ時計エリア要素名調査の開始を通知する
+bool SendStartElementSearchSignal() {
+    HANDLE hEvt = OpenEventW(EVENT_MODIFY_STATE, FALSE, uclock::ipc::kStartElementSearchEventName);
+    if (!hEvt) {
+        return false;
+    }
+    SetEvent(hEvt);
+    CloseHandle(hEvt);
+    return true;
+}
+
 std::atomic<bool> g_cancelConfirmOpen{ false };
 
 // 共有メモリから最新のタイマー・ヒント状態を読み取る
@@ -84,6 +97,10 @@ uclock::ipc::SharedActionState ReadSharedActionState(HANDLE hMap) {
         for (int i = 0; i < 5; ++i) {
             st.paletteHex[i][std::size(st.paletteHex[i]) - 1] = L'\0';
         }
+        st.searchTargetValue[std::size(st.searchTargetValue) - 1] = L'\0';
+        st.searchElementName[std::size(st.searchElementName) - 1] = L'\0';
+        st.searchElementType[std::size(st.searchElementType) - 1] = L'\0';
+        st.searchSampleText[std::size(st.searchSampleText) - 1] = L'\0';
         UnmapViewOfFile(view);
     }
     return st;
@@ -275,15 +292,21 @@ int WINAPI wWinMain(
     if (HasCommandLineFlag(L"--quick-action") || HasCommandLineFlag(L"/quick-action")) {
         return SendOpenQuickActionSignal();
     }
+    bool pendingSearchOnLaunch =
+        HasCommandLineFlag(L"--search") || HasCommandLineFlag(L"/search");
 
-    // 多重起動防止（すでに起動中の場合は設定画面を開く）
+    // 多重起動防止（すでに起動中の場合は --search なら調査開始、それ以外は設定画面を開く）
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, uclock::ipc::kLoaderMutexName);
     if (!hMutex) {
         return 1;
     }
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(hMutex);
-        SendOpenSettingsSignal();
+        if (pendingSearchOnLaunch) {
+            SendStartElementSearchSignal();
+        } else {
+            SendOpenSettingsSignal();
+        }
         return 0;
     }
 
@@ -317,6 +340,10 @@ int WINAPI wWinMain(
     HANDLE hStartEyedropperEvent = CreateEventW(nullptr, FALSE, FALSE, uclock::ipc::kStartEyedropperEventName);
     HANDLE hEyedropperSlotChangedEvent = CreateEventW(nullptr, FALSE, FALSE, uclock::ipc::kEyedropperSlotChangedEventName);
     HANDLE hEyedropperResultEvent = CreateEventW(nullptr, FALSE, FALSE, uclock::ipc::kEyedropperResultEventName);
+    HANDLE hStartSearchEvent = CreateEventW(nullptr, FALSE, FALSE, uclock::ipc::kStartElementSearchEventName);
+    HANDLE hSearchAtPointEvent = CreateEventW(nullptr, FALSE, FALSE, uclock::ipc::kSearchElementAtPointEventName);
+    HANDLE hSearchResultEvent = CreateEventW(nullptr, FALSE, FALSE, uclock::ipc::kSearchElementResultEventName);
+    HANDLE hTouchpadWheelEvent = CreateEventW(nullptr, FALSE, FALSE, uclock::ipc::kTouchpadWheelEventName);
     HANDLE hShutdownRestartEvent = CreateEventW(nullptr, TRUE, FALSE, uclock::ipc::kShutdownRestartExplorerEventName);
     HANDLE hSharedStateMap = CreateFileMappingW(
         INVALID_HANDLE_VALUE,
@@ -330,10 +357,16 @@ int WINAPI wWinMain(
         !hOpenSettingsEvent || !hOpenQuickActionEvent || !hTimerFinishedEvent ||
         !hConfirmCancelEvent || !hCancelTimerEvent || !hUpdateHintEvent ||
         !hExecuteShortcutEvent || !hSetCaffeineEvent || !hStartEyedropperEvent ||
-        !hEyedropperSlotChangedEvent || !hEyedropperResultEvent || !hShutdownRestartEvent) {
+        !hEyedropperSlotChangedEvent || !hEyedropperResultEvent ||
+        !hStartSearchEvent || !hSearchAtPointEvent || !hSearchResultEvent ||
+        !hTouchpadWheelEvent || !hShutdownRestartEvent) {
         uclock::Logger::Error(L"IPC イベントの作成に失敗しました。");
         if (hSharedStateMap) CloseHandle(hSharedStateMap);
         if (hShutdownRestartEvent) CloseHandle(hShutdownRestartEvent);
+        if (hTouchpadWheelEvent) CloseHandle(hTouchpadWheelEvent);
+        if (hSearchResultEvent) CloseHandle(hSearchResultEvent);
+        if (hSearchAtPointEvent) CloseHandle(hSearchAtPointEvent);
+        if (hStartSearchEvent) CloseHandle(hStartSearchEvent);
         if (hEyedropperResultEvent) CloseHandle(hEyedropperResultEvent);
         if (hEyedropperSlotChangedEvent) CloseHandle(hEyedropperSlotChangedEvent);
         if (hStartEyedropperEvent) CloseHandle(hStartEyedropperEvent);
@@ -354,10 +387,79 @@ int WINAPI wWinMain(
         return 1;
     }
 
+    // 共有メモリを永続マップして、高精度タッチパッド監視のホバー判定・delta加算を超軽量に行う
+    auto* sharedStateView = hSharedStateMap
+        ? reinterpret_cast<uclock::ipc::SharedActionState*>(
+            MapViewOfFile(hSharedStateMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(uclock::ipc::SharedActionState)))
+        : nullptr;
+    if (sharedStateView) {
+        sharedStateView->clockHoverActive = 0;
+        sharedStateView->touchpadWheelDelta = 0;
+        sharedStateView->hoverClockLeft = 0;
+        sharedStateView->hoverClockTop = 0;
+        sharedStateView->hoverClockRight = 0;
+        sharedStateView->hoverClockBottom = 0;
+        sharedStateView->eyedropperRunning = 0;
+    }
+
+    uclock::loader::TouchpadWatcher::Start(
+        hInstance,
+        [sharedStateView]() -> bool {
+            if (!sharedStateView) {
+                return false;
+            }
+            // スポイト稼働中も指を離さずにパレット切替できるよう監視を維持する
+            if (InterlockedCompareExchange(
+                    reinterpret_cast<volatile LONG*>(&sharedStateView->eyedropperRunning), 0, 0) != 0) {
+                return true;
+            }
+            if (InterlockedCompareExchange(
+                    reinterpret_cast<volatile LONG*>(&sharedStateView->clockHoverActive), 0, 0) != 0) {
+                return true;
+            }
+            const RECT clockRc{
+                sharedStateView->hoverClockLeft,
+                sharedStateView->hoverClockTop,
+                sharedStateView->hoverClockRight,
+                sharedStateView->hoverClockBottom
+            };
+            if (clockRc.right > clockRc.left && clockRc.bottom > clockRc.top) {
+                POINT pt{};
+                if (GetCursorPos(&pt) && PtInRect(&clockRc, pt)) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        [sharedStateView, hTouchpadWheelEvent](int delta) {
+            if (sharedStateView && delta != 0) {
+                if (InterlockedCompareExchange(
+                        reinterpret_cast<volatile LONG*>(&sharedStateView->eyedropperRunning), 0, 0) != 0) {
+                    uclock::loader::EyedropperTool::PostTouchpadWheel(delta);
+                    return;
+                }
+                InterlockedExchangeAdd(
+                    reinterpret_cast<volatile LONG*>(&sharedStateView->touchpadWheelDelta),
+                    static_cast<LONG>(delta));
+                if (hTouchpadWheelEvent) {
+                    SetEvent(hTouchpadWheelEvent);
+                }
+            }
+        });
+
     // 初回および explorer.exe 再起動時の自動再注入ループ
     bool running = true;
     bool firstAttempt = true;
+    ULONGLONG lastExplorerExitTick = 0;
     while (running) {
+        // 前回のコアDLLが残留している場合は先に安全終了させてからイベントを全リセットする
+        if (firstAttempt && WaitForSingleObject(hReadyEvent, 0) == WAIT_OBJECT_0) {
+            ResetEvent(hCleanupDoneEvent);
+            SetEvent(hShutdownEvent);
+            WaitForSingleObject(hCleanupDoneEvent, 1500);
+        }
+        ResetEvent(hShutdownEvent);
+        ResetEvent(hShutdownRestartEvent);
         ResetEvent(hReadyEvent);
         ResetEvent(hCleanupDoneEvent);
 
@@ -393,12 +495,16 @@ int WINAPI wWinMain(
             continue;
         }
         firstAttempt = false;
+        if (pendingSearchOnLaunch) {
+            pendingSearchOnLaunch = false;
+            SetEvent(hStartSearchEvent);
+        }
 
         // explorer.exe プロセス終了・設定GUI・ヒント・通知・終了イベントを低負荷待機
         HANDLE hExplorer = OpenProcess(SYNCHRONIZE, FALSE, explorerPid);
         bool needReinject = false;
         while (running && !needReinject) {
-            HANDLE waitHandles[11] = {
+            HANDLE waitHandles[12] = {
                 hShutdownEvent,
                 hShutdownRestartEvent,
                 hOpenSettingsEvent,
@@ -409,15 +515,17 @@ int WINAPI wWinMain(
                 hExecuteShortcutEvent,
                 hSetCaffeineEvent,
                 hStartEyedropperEvent,
+                hStartSearchEvent,
                 hExplorer
             };
-            const DWORD handleCount = hExplorer ? 11 : 10;
+            const DWORD handleCount = hExplorer ? 12 : 11;
             const DWORD waitResult = WaitForMultipleObjects(handleCount, waitHandles, FALSE, INFINITE);
 
             if (waitResult == WAIT_OBJECT_0) {
                 // 通常終了イベントを受信（右クリック「終了」または --unload）
                 uclock::Logger::Info(L"終了シグナルを受信しました。コアDLLのクリーンアップ完了を待機します。");
                 SetThreadExecutionState(ES_CONTINUOUS);
+                uclock::loader::ElementSearchTool::CancelIfActive();
                 uclock::loader::EyedropperTool::CancelIfActive();
                 uclock::loader::HintTooltipWindow::Hide();
                 uclock::loader::SettingsWindow::CloseIfOpen();
@@ -428,6 +536,7 @@ int WINAPI wWinMain(
                 // 終了＋エクスプローラー再起動イベントを受信（Shift 押下中の終了）
                 uclock::Logger::Info(L"終了＋エクスプローラー再起動シグナルを受信しました。");
                 SetThreadExecutionState(ES_CONTINUOUS);
+                uclock::loader::ElementSearchTool::CancelIfActive();
                 uclock::loader::EyedropperTool::CancelIfActive();
                 uclock::loader::HintTooltipWindow::Hide();
                 uclock::loader::SettingsWindow::CloseIfOpen();
@@ -511,65 +620,232 @@ int WINAPI wWinMain(
                     eyeParams.paletteHex[static_cast<size_t>(i)] = reqSt.paletteHex[i];
                 }
 
-                uclock::loader::HintTooltipWindow::Hide();
-                uclock::loader::EyedropperTool::StartAsync(
-                    hInstance,
-                    eyeParams,
-                    [hSharedStateMap, hEyedropperSlotChangedEvent](int newSlotIndex) {
-                        if (hSharedStateMap) {
-                            void* view = MapViewOfFile(hSharedStateMap, FILE_MAP_WRITE, 0, 0, sizeof(uclock::ipc::SharedActionState));
-                            if (view) {
-                                auto* st = reinterpret_cast<uclock::ipc::SharedActionState*>(view);
-                                st->eyedropperActiveSlot = std::clamp(newSlotIndex, 0, uclock::kColorPaletteSlots - 1);
-                                UnmapViewOfFile(view);
+                const bool markedByThis = sharedStateView
+                    ? (InterlockedCompareExchange(
+                           reinterpret_cast<volatile LONG*>(&sharedStateView->eyedropperRunning), 1, 0) == 0)
+                    : true;
+                if (!sharedStateView || markedByThis) {
+                    uclock::loader::HintTooltipWindow::Hide();
+                    const bool started = uclock::loader::EyedropperTool::StartAsync(
+                        hInstance,
+                        eyeParams,
+                        [hSharedStateMap, hEyedropperSlotChangedEvent](int newSlotIndex) {
+                            if (hSharedStateMap) {
+                                void* view = MapViewOfFile(hSharedStateMap, FILE_MAP_WRITE, 0, 0, sizeof(uclock::ipc::SharedActionState));
+                                if (view) {
+                                    auto* st = reinterpret_cast<uclock::ipc::SharedActionState*>(view);
+                                    st->eyedropperActiveSlot = std::clamp(newSlotIndex, 0, uclock::kColorPaletteSlots - 1);
+                                    UnmapViewOfFile(view);
+                                }
                             }
-                        }
-                        if (hEyedropperSlotChangedEvent) {
-                            SetEvent(hEyedropperSlotChangedEvent);
-                        }
-                    },
-                    [iniPath, hSharedStateMap, hEyedropperResultEvent](
-                        uclock::loader::EyedropperOutcome outcome,
-                        int slotIndex,
-                        uint32_t rgb24,
-                        const std::wstring& hexText) {
-                        if (outcome == uclock::loader::EyedropperOutcome::PickedNewColor && !hexText.empty()) {
-                            // 選択中パレットへ新規色を上書き保存（uclock.ini へ永続化）
-                            uclock::UClockConfig latestCfg = uclock::ConfigManager::Load(iniPath);
-                            const int idx = std::clamp(slotIndex, 0, uclock::kColorPaletteSlots - 1);
-                            latestCfg.colorPalette[static_cast<size_t>(idx)] = hexText;
-                            uclock::ConfigManager::Save(iniPath, latestCfg);
+                            if (hEyedropperSlotChangedEvent) {
+                                SetEvent(hEyedropperSlotChangedEvent);
+                            }
+                        },
+                        [iniPath, sharedStateView, hSharedStateMap, hEyedropperResultEvent](
+                            uclock::loader::EyedropperOutcome outcome,
+                            int slotIndex,
+                            uint32_t rgb24,
+                            const std::wstring& hexText) {
+                            if (sharedStateView) {
+                                InterlockedExchange(reinterpret_cast<volatile LONG*>(&sharedStateView->eyedropperRunning), 0);
+                            }
+                            if (outcome == uclock::loader::EyedropperOutcome::PickedNewColor && !hexText.empty()) {
+                                // 選択中パレットへ新規色を上書き保存（uclock.ini へ永続化）
+                                uclock::UClockConfig latestCfg = uclock::ConfigManager::Load(iniPath);
+                                const int idx = std::clamp(slotIndex, 0, uclock::kColorPaletteSlots - 1);
+                                latestCfg.colorPalette[static_cast<size_t>(idx)] = hexText;
+                                uclock::ConfigManager::Save(iniPath, latestCfg);
+                                uclock::loader::QuickActionWindow::NotifyPaletteUpdated();
+                            }
+
+                            if (hSharedStateMap) {
+                                void* view = MapViewOfFile(hSharedStateMap, FILE_MAP_WRITE, 0, 0, sizeof(uclock::ipc::SharedActionState));
+                                if (view) {
+                                    auto* st = reinterpret_cast<uclock::ipc::SharedActionState*>(view);
+                                    st->eyedropperResultMode = static_cast<int32_t>(outcome);
+                                    st->eyedropperResultSlot = static_cast<int32_t>(slotIndex);
+                                    st->pickedColorRgb = (outcome != uclock::loader::EyedropperOutcome::Cancelled) ? rgb24 : 0;
+                                    wcsncpy_s(
+                                        st->pickedColorHex,
+                                        (outcome != uclock::loader::EyedropperOutcome::Cancelled) ? hexText.c_str() : L"",
+                                        _TRUNCATE);
+                                    UnmapViewOfFile(view);
+                                }
+                            }
+                            if (hEyedropperResultEvent) {
+                                SetEvent(hEyedropperResultEvent);
+                            }
+                        });
+                    if (!started && markedByThis && sharedStateView) {
+                        InterlockedExchange(reinterpret_cast<volatile LONG*>(&sharedStateView->eyedropperRunning), 0);
+                    }
+                }
+            } else if (waitResult == WAIT_OBJECT_0 + 10) {
+                // 時計エリアの要素名を調べる（クリック座標をコアDLLへ送り UI スレッド走査結果を保存）
+                uclock::loader::HintTooltipWindow::Hide();
+                uclock::loader::EyedropperTool::CancelIfActive();
+                uclock::loader::ElementSearchTool::StartAsync(
+                    hInstance,
+                    [iniPath, hSharedStateMap, hSearchAtPointEvent, hSearchResultEvent, hReloadEvent](bool picked, POINT pt) {
+                        if (!picked) {
+                            return;
                         }
 
-                        if (hSharedStateMap) {
-                            void* view = MapViewOfFile(hSharedStateMap, FILE_MAP_WRITE, 0, 0, sizeof(uclock::ipc::SharedActionState));
-                            if (view) {
-                                auto* st = reinterpret_cast<uclock::ipc::SharedActionState*>(view);
-                                st->eyedropperResultMode = static_cast<int32_t>(outcome);
-                                st->eyedropperResultSlot = static_cast<int32_t>(slotIndex);
-                                st->pickedColorRgb = (outcome != uclock::loader::EyedropperOutcome::Cancelled) ? rgb24 : 0;
-                                wcsncpy_s(
-                                    st->pickedColorHex,
-                                    (outcome != uclock::loader::EyedropperOutcome::Cancelled) ? hexText.c_str() : L"",
-                                    _TRUNCATE);
-                                UnmapViewOfFile(view);
+                        // ElementSearchTool スレッドを即座に開放するため、結果待機・ダイアログ表示は別スレッドで実行する
+                        static std::atomic<bool> searchInFlight{ false };
+                        bool expected = false;
+                        if (!searchInFlight.compare_exchange_strong(expected, true)) {
+                            return;
+                        }
+
+                        HANDLE hSelfProc = GetCurrentProcess();
+                        auto dupHandle = [hSelfProc](HANDLE src) -> HANDLE {
+                            if (!src) return nullptr;
+                            HANDLE dst = nullptr;
+                            if (!DuplicateHandle(hSelfProc, src, hSelfProc, &dst, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                                return nullptr;
                             }
+                            return dst;
+                        };
+                        HANDLE hMapDup = dupHandle(hSharedStateMap);
+                        HANDLE hSearchAtPointDup = dupHandle(hSearchAtPointEvent);
+                        HANDLE hSearchResultDup = dupHandle(hSearchResultEvent);
+                        HANDLE hReloadDup = dupHandle(hReloadEvent);
+                        if (!hMapDup || !hSearchAtPointDup || !hSearchResultDup) {
+                            if (hReloadDup) CloseHandle(hReloadDup);
+                            if (hSearchResultDup) CloseHandle(hSearchResultDup);
+                            if (hSearchAtPointDup) CloseHandle(hSearchAtPointDup);
+                            if (hMapDup) CloseHandle(hMapDup);
+                            searchInFlight.store(false);
+                            return;
                         }
-                        if (hEyedropperResultEvent) {
-                            SetEvent(hEyedropperResultEvent);
-                        }
+
+                        std::thread([iniPath, hMapDup, hSearchAtPointDup, hSearchResultDup, hReloadDup, pt]() {
+                            struct InFlightGuard {
+                                HANDLE h1;
+                                HANDLE h2;
+                                HANDLE h3;
+                                HANDLE h4;
+                                ~InFlightGuard() {
+                                    if (h4) CloseHandle(h4);
+                                    if (h3) CloseHandle(h3);
+                                    if (h2) CloseHandle(h2);
+                                    if (h1) CloseHandle(h1);
+                                    searchInFlight.store(false);
+                                }
+                            } guard{ hMapDup, hSearchAtPointDup, hSearchResultDup, hReloadDup };
+
+                            ResetEvent(hSearchResultDup);
+                            if (hMapDup) {
+                                void* view = MapViewOfFile(hMapDup, FILE_MAP_WRITE, 0, 0, sizeof(uclock::ipc::SharedActionState));
+                                if (view) {
+                                    auto* st = reinterpret_cast<uclock::ipc::SharedActionState*>(view);
+                                    st->searchClickX = pt.x;
+                                    st->searchClickY = pt.y;
+                                    st->searchFound = 0;
+                                    st->searchTargetValue[0] = L'\0';
+                                    st->searchElementName[0] = L'\0';
+                                    st->searchElementType[0] = L'\0';
+                                    st->searchSampleText[0] = L'\0';
+                                    UnmapViewOfFile(view);
+                                }
+                            }
+                            if (hSearchAtPointDup) {
+                                SetEvent(hSearchAtPointDup);
+                            }
+
+                            if (WaitForSingleObject(hSearchResultDup, 4000) == WAIT_OBJECT_0) {
+                                const auto res = ReadSharedActionState(hMapDup);
+                                const std::wstring targetVal = res.searchTargetValue;
+                                const std::wstring elemName = res.searchElementName;
+                                const std::wstring elemType = res.searchElementType;
+                                const std::wstring sampleTxt = res.searchSampleText;
+
+                                if (res.searchFound != 0 && !targetVal.empty()) {
+                                    std::wstring msg =
+                                        L"クリックした箇所から以下の XAML 要素を検出しました。\n"
+                                        L"時計の接続対象 (TargetElementName) として uclock.ini に保存しますか？\n\n"
+                                        L"保存する識別子: " + targetVal + L"\n"
+                                        L"要素名 (Name): " + (elemName.empty() ? L"(なし)" : elemName) + L"\n"
+                                        L"型名: " + (elemType.empty() ? L"(不明)" : elemType);
+                                    if (!sampleTxt.empty()) {
+                                        msg += L"\n表示テキスト: " + sampleTxt;
+                                    }
+                                    const int ans = MessageBoxW(
+                                        nullptr,
+                                        msg.c_str(),
+                                        L"UClock - 時計エリアの要素名調査",
+                                        MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
+                                    if (ans == IDYES) {
+                                        uclock::UClockConfig latest = uclock::ConfigManager::Load(iniPath);
+                                        latest.targetElementName = targetVal;
+                                        if (uclock::ConfigManager::Save(iniPath, latest)) {
+                                            uclock::Logger::Info(L"TargetElementName を保存しました: " + targetVal);
+                                            if (hReloadDup) {
+                                                SetEvent(hReloadDup);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    MessageBoxW(
+                                        nullptr,
+                                        L"クリックした位置から XAML 要素を取得できませんでした。\nタスクバーの時計の文字の上を直接クリックしてもう一度お試しください。",
+                                        L"UClock - 時計エリアの要素名調査",
+                                        MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
+                                }
+                            } else {
+                                MessageBoxW(
+                                    nullptr,
+                                    L"XAML 要素の応答がタイムアウトしました。もう一度お試しください。",
+                                    L"UClock - 時計エリアの要素名調査",
+                                    MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+                            }
+                        }).detach();
                     });
-            } else if (hExplorer && waitResult == WAIT_OBJECT_0 + 10) {
-                // explorer.exe が再起動された -> 新しい explorer.exe へ自動再接続
-                uclock::Logger::Warn(L"explorer.exe の終了を検知しました。再起動後に自動再接続します。");
+            } else if (hExplorer && waitResult == WAIT_OBJECT_0 + 11) {
+                // explorer.exe が再起動された -> 30秒以内の連続異常終了時は安全のため自動再接続を停止
+                const ULONGLONG nowTick = GetTickCount64();
+                const bool rapidRepeatedExit =
+                    (lastExplorerExitTick != 0 && (nowTick - lastExplorerExitTick) <= 30000);
+                lastExplorerExitTick = nowTick;
+
+                uclock::Logger::Warn(L"explorer.exe の終了を検知しました。");
+                if (sharedStateView) {
+                    InterlockedExchange(reinterpret_cast<volatile LONG*>(&sharedStateView->clockHoverActive), 0);
+                    InterlockedExchange(reinterpret_cast<volatile LONG*>(&sharedStateView->touchpadWheelDelta), 0);
+                    InterlockedExchange(reinterpret_cast<volatile LONG*>(&sharedStateView->eyedropperRunning), 0);
+                    sharedStateView->hoverClockLeft = 0;
+                    sharedStateView->hoverClockTop = 0;
+                    sharedStateView->hoverClockRight = 0;
+                    sharedStateView->hoverClockBottom = 0;
+                }
                 SetThreadExecutionState(ES_CONTINUOUS);
+                uclock::loader::ElementSearchTool::CancelIfActive();
                 uclock::loader::EyedropperTool::CancelIfActive();
                 uclock::loader::HintTooltipWindow::Hide();
-                needReinject = true;
-                if (WaitForSingleObject(hShutdownEvent, 2000) == WAIT_OBJECT_0) {
+
+                if (rapidRepeatedExit) {
+                    uclock::Logger::Error(L"30 秒以内に explorer.exe の異常終了が連続したため、自動再接続を停止します。");
                     uclock::loader::SettingsWindow::CloseIfOpen();
                     uclock::loader::QuickActionWindow::CloseIfOpen();
+                    MessageBoxW(
+                        nullptr,
+                        L"30 秒以内に explorer.exe の異常終了が連続して発生したため、\n"
+                        L"タスクバー保護のため UClock の自動再起動を停止しました。\n\n"
+                        L"Windows のアップデートや設定の影響が考えられるため、\n"
+                        L"必要に応じて設定を確認のうえ手動で再起動してください。",
+                        L"UClock - 安全保護機能",
+                        MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
                     running = false;
+                } else {
+                    uclock::Logger::Warn(L"explorer.exe 再起動後に自動再接続します。");
+                    needReinject = true;
+                    if (WaitForSingleObject(hShutdownEvent, 2000) == WAIT_OBJECT_0) {
+                        uclock::loader::SettingsWindow::CloseIfOpen();
+                        uclock::loader::QuickActionWindow::CloseIfOpen();
+                        running = false;
+                    }
                 }
             } else {
                 running = false;
@@ -581,14 +857,30 @@ int WINAPI wWinMain(
     }
 
     SetThreadExecutionState(ES_CONTINUOUS);
+    uclock::loader::TouchpadWatcher::Stop();
+    uclock::loader::ElementSearchTool::CancelIfActive();
     uclock::loader::EyedropperTool::CancelIfActive();
     uclock::loader::HintTooltipWindow::Shutdown();
     uclock::loader::SettingsWindow::CloseIfOpen();
     uclock::loader::QuickActionWindow::CloseIfOpen();
     uclock::Logger::Info(L"=== UClock ローダー終了 ===");
 
+    if (sharedStateView) {
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&sharedStateView->clockHoverActive), 0);
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&sharedStateView->touchpadWheelDelta), 0);
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&sharedStateView->eyedropperRunning), 0);
+        sharedStateView->hoverClockLeft = 0;
+        sharedStateView->hoverClockTop = 0;
+        sharedStateView->hoverClockRight = 0;
+        sharedStateView->hoverClockBottom = 0;
+        UnmapViewOfFile(sharedStateView);
+    }
     if (hSharedStateMap) CloseHandle(hSharedStateMap);
     CloseHandle(hShutdownRestartEvent);
+    CloseHandle(hTouchpadWheelEvent);
+    CloseHandle(hSearchResultEvent);
+    CloseHandle(hSearchAtPointEvent);
+    CloseHandle(hStartSearchEvent);
     CloseHandle(hEyedropperResultEvent);
     CloseHandle(hEyedropperSlotChangedEvent);
     CloseHandle(hStartEyedropperEvent);

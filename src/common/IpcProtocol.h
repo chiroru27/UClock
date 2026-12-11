@@ -67,8 +67,20 @@ constexpr wchar_t kEyedropperSlotChangedEventName[] = L"Local\\UClock_Eyedropper
 // 画面スポイト取得完了通知イベント（ローダー -> コアDLL）
 constexpr wchar_t kEyedropperResultEventName[] = L"Local\\UClock_EyedropperResult_Event_v1";
 
+// 時計エリア要素名調査（サーチモード）開始要求イベント（コアDLL / --search -> ローダー）
+constexpr wchar_t kStartElementSearchEventName[] = L"Local\\UClock_StartElementSearch_Event_v1";
+
+// クリック座標の XAML 要素検査要求イベント（ローダー -> コアDLL）
+constexpr wchar_t kSearchElementAtPointEventName[] = L"Local\\UClock_SearchElementAtPoint_Event_v1";
+
+// クリック座標の XAML 要素検査結果通知イベント（コアDLL -> ローダー）
+constexpr wchar_t kSearchElementResultEventName[] = L"Local\\UClock_SearchElementResult_Event_v1";
+
+// 高精度タッチパッドの 2 本指スクロール通知イベント（ローダー -> コアDLL）
+constexpr wchar_t kTouchpadWheelEventName[] = L"Local\\UClock_TouchpadWheel_Event_v1";
+
 // コアDLL ⇔ ローダー間の軽量状態受け渡し用共有メモリ
-constexpr wchar_t kSharedActionStateMapName[] = L"Local\\UClock_SharedActionState_v6";
+constexpr wchar_t kSharedActionStateMapName[] = L"Local\\UClock_SharedActionState_v9";
 
 struct SharedActionState {
     int32_t finishedMinutes;
@@ -100,8 +112,26 @@ struct SharedActionState {
     uint32_t pickedColorRgb;         // 0x00RRGGBB（取得色またはコピー色）
     wchar_t pickedColorHex[16];      // "#RRGGBB"（空ならキャンセル）
 
+    // 時計エリア要素名調査（クリック座標 -> 検出結果）
+    int32_t searchClickX;
+    int32_t searchClickY;
+    int32_t searchFound;             // 1=検出成功, 0=見つからず
+    wchar_t searchTargetValue[128];  // uclock.ini の TargetElementName に保存する識別子
+    wchar_t searchElementName[128];  // 検出された XAML 要素名 (Name)
+    wchar_t searchElementType[128];  // 検出された XAML 型名
+    wchar_t searchSampleText[128];   // 検出要素（または配下 TextBlock）の現在テキスト
+
     wchar_t hintText[1024];   // 空文字なら非表示（複数行・長文スニペットプレビュー対応）
     wchar_t shortcutKeys[64]; // 実行するショートカットキー文字列（例: "Win+Tab"）
+
+    // 時計ホバー状態およびタッチパッド 2 本指スクロール累積 delta
+    int32_t clockHoverActive;   // 1=時計上ホバー中, 0=それ以外（コアDLL -> ローダー）
+    int32_t touchpadWheelDelta; // InterlockedExchangeAdd / InterlockedExchange で受け渡す delta
+    int32_t hoverClockLeft;
+    int32_t hoverClockTop;
+    int32_t hoverClockRight;
+    int32_t hoverClockBottom;
+    int32_t eyedropperRunning;  // 1=スポイト稼働中（タッチパッド監視の干渉防止）
 };
 
 } // namespace uclock::ipc

@@ -185,6 +185,124 @@ double GetHorizontalPadding(const xaml::FrameworkElement& fe) {
     return 0.0;
 }
 
+// UI スレッド待機用ハンドル管理（タイムアウト時もダングリング参照を起こさない）
+struct UiSyncState {
+    HANDLE hDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ~UiSyncState() {
+        if (hDone) {
+            CloseHandle(hDone);
+            hDone = nullptr;
+        }
+    }
+};
+
+struct UiPointSearchState {
+    HANDLE hDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ElementSearchResult result;
+    ~UiPointSearchState() {
+        if (hDone) {
+            CloseHandle(hDone);
+            hDone = nullptr;
+        }
+    }
+};
+
+struct TrayWindowInfo {
+    RECT trayRect{};
+    UINT dpi = 96;
+    std::vector<RECT> bridgeRects;
+};
+
+struct BridgeEnumContext {
+    std::vector<RECT>* outBridgeRects = nullptr;
+};
+
+BOOL CALLBACK EnumTrayBridgeChildProc(HWND child, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<BridgeEnumContext*>(lParam);
+    if (!ctx || !ctx->outBridgeRects) {
+        return FALSE;
+    }
+    wchar_t clsName[256]{};
+    if (GetClassNameW(child, clsName, static_cast<int>(std::size(clsName))) > 0) {
+        if (ContainsCaseInsensitive(clsName, L"DesktopWindowContentBridge")) {
+            RECT rc{};
+            if (GetWindowRect(child, &rc) && (rc.right > rc.left) && (rc.bottom > rc.top)) {
+                ctx->outBridgeRects->push_back(rc);
+            }
+        }
+    }
+    return TRUE;
+}
+
+std::vector<TrayWindowInfo> CollectTaskbarWindowInfos() {
+    std::vector<TrayWindowInfo> infos;
+    auto collectOneTray = [&](HWND hTray) {
+        if (!hTray || !IsWindow(hTray)) return;
+        TrayWindowInfo info;
+        if (!GetWindowRect(hTray, &info.trayRect)) {
+            return;
+        }
+        info.dpi = GetDpiForWindow(hTray);
+        if (info.dpi == 0) info.dpi = 96;
+        BridgeEnumContext ctx{ &info.bridgeRects };
+        EnumChildWindows(hTray, EnumTrayBridgeChildProc, reinterpret_cast<LPARAM>(&ctx));
+        infos.push_back(std::move(info));
+    };
+
+    collectOneTray(FindWindowW(L"Shell_TrayWnd", nullptr));
+    HWND secTray = nullptr;
+    while ((secTray = FindWindowExW(nullptr, secTray, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+        collectOneTray(secTray);
+    }
+    return infos;
+}
+
+bool IsGenericXamlLayoutType(const std::wstring& typeName) {
+    return ContainsCaseInsensitive(typeName, L"TextBlock") ||
+           ContainsCaseInsensitive(typeName, L"StackPanel") ||
+           ContainsCaseInsensitive(typeName, L"Grid") ||
+           ContainsCaseInsensitive(typeName, L"Border") ||
+           ContainsCaseInsensitive(typeName, L"ContentPresenter") ||
+           ContainsCaseInsensitive(typeName, L"Rectangle") ||
+           ContainsCaseInsensitive(typeName, L"Canvas") ||
+           ContainsCaseInsensitive(typeName, L"Viewbox");
+}
+
+// 現在のローカル時刻（24時間制・12時間制、および直前1分）の候補文字列と一致するか判定
+bool TextLooksLikeCurrentClockTime(const std::wstring& text) {
+    if (text.empty() || text.size() > 64) {
+        return false;
+    }
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+
+    auto checkTime = [&](int h24, int minute) -> bool {
+        const int h12 = (h24 % 12 == 0) ? 12 : (h24 % 12);
+        wchar_t b1[16]{}, b2[16]{}, b3[16]{}, b4[16]{};
+        swprintf_s(b1, L"%02d:%02d", h24, minute);
+        swprintf_s(b2, L"%d:%02d", h24, minute);
+        swprintf_s(b3, L"%02d:%02d", h12, minute);
+        swprintf_s(b4, L"%d:%02d", h12, minute);
+        return text.find(b1) != std::wstring::npos ||
+               text.find(b2) != std::wstring::npos ||
+               text.find(b3) != std::wstring::npos ||
+               text.find(b4) != std::wstring::npos;
+    };
+
+    if (checkTime(st.wHour, st.wMinute)) {
+        return true;
+    }
+    // 分切り替わり直後のレースを防ぐため直前 1 分も許容
+    int prevMin = static_cast<int>(st.wMinute) - 1;
+    int prevHour = static_cast<int>(st.wHour);
+    if (prevMin < 0) {
+        prevMin = 59;
+        prevHour = (prevHour + 23) % 24;
+    }
+    return checkTime(prevHour, prevMin);
+}
+
 // 親要素のクラス名がタスクバー全体ルートに達していないか確認する安全境界
 bool IsStopParentBoundary(const xaml::DependencyObject& obj) {
     const std::wstring cls = winrt::get_class_name(obj).c_str();
@@ -323,6 +441,73 @@ void SendCaffeineStateToLoader(bool enabled) {
     }
 }
 
+// カーソル位置を含むタスクバーから時計領域の物理スクリーン矩形を推定する
+bool EstimateClockScreenRectAtCursor(double slotW, RECT& outRc) {
+    outRc = {};
+    POINT pt{};
+    if (!GetCursorPos(&pt)) {
+        return false;
+    }
+
+    HWND targetTray = nullptr;
+    RECT targetTrayRc{};
+    auto checkTray = [&](HWND hTray) {
+        if (!hTray || !IsWindow(hTray)) return false;
+        RECT rc{};
+        if (GetWindowRect(hTray, &rc) && PtInRect(&rc, pt)) {
+            targetTray = hTray;
+            targetTrayRc = rc;
+            return true;
+        }
+        return false;
+    };
+
+    if (!checkTray(FindWindowW(L"Shell_TrayWnd", nullptr))) {
+        HWND secTray = nullptr;
+        while ((secTray = FindWindowExW(nullptr, secTray, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+            if (checkTray(secTray)) break;
+        }
+    }
+    if (!targetTray) {
+        targetTray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (!targetTray || !GetWindowRect(targetTray, &targetTrayRc)) {
+            return false;
+        }
+    }
+
+    UINT dpi = GetDpiForWindow(targetTray);
+    if (dpi == 0) dpi = 96;
+    const double effectiveW = (slotW > 20.0) ? slotW : 100.0;
+    const int halfW = std::max(36, static_cast<int>(std::round(effectiveW * 0.60 * dpi / 96.0)));
+    outRc.left = std::max(targetTrayRc.left, pt.x - halfW);
+    outRc.right = std::min(targetTrayRc.right, pt.x + halfW);
+    outRc.top = targetTrayRc.top;
+    outRc.bottom = targetTrayRc.bottom;
+    return (outRc.right > outRc.left && outRc.bottom > outRc.top);
+}
+
+// 時計エリア上のカーソルホバー状態・時計矩形を共有メモリへ通知（ローダー側タッチパッド監視の省電力判定用）
+void SendClockHoverStateToLoader(bool hovered, const RECT* optClockRect = nullptr) {
+    HANDLE hMap = OpenFileMappingW(FILE_MAP_WRITE, FALSE, ipc::kSharedActionStateMapName);
+    if (!hMap) return;
+    void* view = MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, sizeof(ipc::SharedActionState));
+    if (view) {
+        auto* st = reinterpret_cast<ipc::SharedActionState*>(view);
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&st->clockHoverActive), hovered ? 1 : 0);
+        if (optClockRect && optClockRect->right > optClockRect->left && optClockRect->bottom > optClockRect->top) {
+            st->hoverClockLeft = optClockRect->left;
+            st->hoverClockTop = optClockRect->top;
+            st->hoverClockRight = optClockRect->right;
+            st->hoverClockBottom = optClockRect->bottom;
+        }
+        if (!hovered) {
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(&st->touchpadWheelDelta), 0);
+        }
+        UnmapViewOfFile(view);
+    }
+    CloseHandle(hMap);
+}
+
 bool TryParseHexColorRgb(const std::wstring& hexText, uint32_t& outRgb24) {
     std::wstring s = hexText;
     if (!s.empty() && s.front() == L'#') {
@@ -453,6 +638,39 @@ bool ClockVisualController::IsCandidateClockElement(
     return false;
 }
 
+void ClockVisualController::RecordObservedSeed(const xaml::FrameworkElement& fe) {
+    if (m_shuttingDown.load() || !fe) {
+        return;
+    }
+
+    try {
+        auto disp = fe.Dispatcher();
+        if (!disp) {
+            return;
+        }
+        void* dispKey = winrt::get_abi(disp);
+        void* elemKey = winrt::get_abi(fe);
+
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_observedSeeds.size() >= 24) {
+            return;
+        }
+        for (const auto& existing : m_observedSeeds) {
+            if (existing.elementKey == elemKey) {
+                return;
+            }
+        }
+
+        ObservedXamlSeed seed;
+        seed.dispatcher = disp;
+        seed.element = fe;
+        seed.dispatcherKey = dispKey;
+        seed.elementKey = elemKey;
+        m_observedSeeds.push_back(std::move(seed));
+    } catch (...) {
+    }
+}
+
 void ClockVisualController::OnElementAdded(
     IXamlDiagnostics* diag,
     InstanceHandle handle,
@@ -466,9 +684,20 @@ void ClockVisualController::OnElementAdded(
     const std::wstring nameStr = elementName ? elementName : L"";
 
     bool dumpTree = false;
+    bool needSeed = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         dumpTree = m_config.dumpVisualTree;
+        const size_t seedCount = m_observedSeeds.size();
+        if (seedCount < 24) {
+            needSeed =
+                ContainsCaseInsensitive(typeStr, L"SystemTrayFrame") ||
+                ContainsCaseInsensitive(typeStr, L"SystemTray") ||
+                ContainsCaseInsensitive(typeStr, L"TaskbarFrame") ||
+                ContainsCaseInsensitive(typeStr, L"Clock") ||
+                ContainsCaseInsensitive(typeStr, L"DateTime") ||
+                (seedCount < 4 && ContainsCaseInsensitive(typeStr, L"TextBlock"));
+        }
     }
 
     if (dumpTree) {
@@ -484,7 +713,8 @@ void ClockVisualController::OnElementAdded(
         }
     }
 
-    if (!IsCandidateClockElement(typeStr, nameStr)) {
+    const bool isCandidate = IsCandidateClockElement(typeStr, nameStr);
+    if (!isCandidate && !needSeed) {
         return;
     }
 
@@ -495,6 +725,12 @@ void ClockVisualController::OnElementAdded(
 
     auto fe = rawObj.try_as<xaml::FrameworkElement>();
     if (!fe) {
+        return;
+    }
+
+    RecordObservedSeed(fe);
+
+    if (!isCandidate) {
         return;
     }
 
@@ -576,151 +812,620 @@ void ClockVisualController::ScanSubtreeForClockOnUiThread(
     }
 }
 
+void ClockVisualController::ScanSubtreeByCurrentTimeOnUiThread(
+    const xaml::DependencyObject& node) {
+    if (m_shuttingDown.load() || !node) {
+        return;
+    }
+
+    try {
+        if (auto tb = node.try_as<controls::TextBlock>()) {
+            const std::wstring text = tb.Text().c_str();
+            if (TextLooksLikeCurrentClockTime(text)) {
+                const std::wstring nameStr = tb.Name().c_str();
+                Logger::Info(
+                    L"時刻テキスト自動検出により時計候補を発見しました: Name=" +
+                    (nameStr.empty() ? L"(無名)" : nameStr) + L", Text=" + text);
+                TryAttachElementOnUiThread(tb, 0);
+                return;
+            }
+        }
+
+        const int32_t count = media::VisualTreeHelper::GetChildrenCount(node);
+        for (int32_t i = 0; i < count; ++i) {
+            auto child = media::VisualTreeHelper::GetChild(node, i);
+            ScanSubtreeByCurrentTimeOnUiThread(child);
+        }
+    } catch (...) {
+    }
+}
+
 bool ClockVisualController::AttachViaDiagnosticsFallback(IXamlDiagnostics* diag) {
-    if (m_shuttingDown.load() || !diag) {
+    if (m_shuttingDown.load()) {
         return false;
     }
 
-    std::vector<xaml::DependencyObject> seedObjects;
-    coreui::CoreDispatcher dispatcher{ nullptr };
-
-    // 1. IXamlDiagnostics::GetDispatcher から UI スレッドディスパッチャを取得
-    try {
-        winrt::com_ptr<IInspectable> dispObj;
-        if (SUCCEEDED(diag->GetDispatcher(dispObj.put())) && dispObj) {
-            dispatcher = dispObj.try_as<coreui::CoreDispatcher>();
-        }
-    } catch (...) {
-    }
-
-    // 2. IXamlDiagnostics::GetUiLayer から UI レイヤーを取得
-    try {
-        winrt::com_ptr<IInspectable> layerObj;
-        if (SUCCEEDED(diag->GetUiLayer(layerObj.put())) && layerObj) {
-            if (auto dep = layerObj.try_as<xaml::DependencyObject>()) {
-                seedObjects.push_back(dep);
-                if (!dispatcher) {
-                    dispatcher = dep.Dispatcher();
-                }
-            }
-        }
-    } catch (...) {
-    }
-
-    // 3. タスクバーウィンドウ群（メイン＋サブモニター）の矩形で HitTest を実行して要素を取得
-    std::vector<RECT> probeRects;
-    auto addTrayRects = [&](HWND hwnd) {
-        if (!hwnd) return;
-        RECT screenRc{};
-        if (GetWindowRect(hwnd, &screenRc)) {
-            probeRects.push_back(screenRc);
-        }
-        RECT clientRc{};
-        if (GetClientRect(hwnd, &clientRc) && (clientRc.right > clientRc.left) && (clientRc.bottom > clientRc.top)) {
-            probeRects.push_back(clientRc);
-        }
+    struct DispatcherGroup {
+        coreui::CoreDispatcher dispatcher{ nullptr };
+        void* dispatcherKey = nullptr;
+        std::vector<winrt::weak_ref<xaml::FrameworkElement>> weakFes;
+        std::vector<winrt::weak_ref<controls::TextBlock>> weakTbs;
     };
 
-    addTrayRects(FindWindowW(L"Shell_TrayWnd", nullptr));
-    HWND secTray = nullptr;
-    while ((secTray = FindWindowExW(nullptr, secTray, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
-        addTrayRects(secTray);
-    }
-
-    std::unordered_set<InstanceHandle> seenHandles;
-    for (const RECT& rc : probeRects) {
-        unsigned int hitCount = 0;
-        InstanceHandle* handles = nullptr;
-        if (SUCCEEDED(diag->HitTest(rc, &hitCount, &handles)) && handles) {
-            for (unsigned int i = 0; i < hitCount; ++i) {
-                if (!seenHandles.insert(handles[i]).second) {
-                    continue;
-                }
-                winrt::com_ptr<IInspectable> rawObj;
-                if (SUCCEEDED(diag->GetIInspectableFromHandle(handles[i], rawObj.put())) && rawObj) {
-                    if (auto dep = rawObj.try_as<xaml::DependencyObject>()) {
-                        seedObjects.push_back(dep);
-                        if (!dispatcher) {
-                            try {
-                                dispatcher = dep.Dispatcher();
-                            } catch (...) {
-                            }
-                        }
-                    }
-                }
+    std::vector<DispatcherGroup> groups;
+    auto getOrAddGroup = [&](const coreui::CoreDispatcher& disp) -> DispatcherGroup* {
+        if (!disp) return nullptr;
+        void* dispKey = winrt::get_abi(disp);
+        for (auto& g : groups) {
+            if (g.dispatcherKey == dispKey) {
+                return &g;
             }
-            CoTaskMemFree(handles);
         }
-    }
+        DispatcherGroup g;
+        g.dispatcher = disp;
+        g.dispatcherKey = dispKey;
+        groups.push_back(std::move(g));
+        return &groups.back();
+    };
 
-    if (!dispatcher) {
-        Logger::Warn(L"フォールバック探索: CoreDispatcher を取得できませんでした。");
-        return false;
-    }
-
+    // 1. まず既に観測済みの XAML シードおよびバインディングから安全に Dispatcher・ルート候補を収集
     bool dumpTree = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         dumpTree = m_config.dumpVisualTree;
-    }
-
-    auto runScan = [this, seedObjects, dumpTree]() {
-        try {
-            std::unordered_set<void*> scannedRoots;
-            auto climbAndScan = [&](const xaml::DependencyObject& startObj) {
-                if (!startObj) return;
-                xaml::DependencyObject root = startObj;
-                for (int guard = 0; guard < 64; ++guard) {
-                    auto parent = media::VisualTreeHelper::GetParent(root);
-                    if (!parent) break;
-                    root = parent;
+        for (const auto& seed : m_observedSeeds) {
+            if (seed.dispatcher && seed.element) {
+                if (auto* grp = getOrAddGroup(seed.dispatcher)) {
+                    grp->weakFes.push_back(seed.element);
                 }
-                void* rootKey = winrt::get_abi(root);
-                if (scannedRoots.insert(rootKey).second) {
-                    ScanSubtreeForClockOnUiThread(root, dumpTree);
-                }
-            };
-
-            for (const auto& seed : seedObjects) {
-                climbAndScan(seed);
             }
-
-            // 念のため現在の XAML Window ルートからも走査
-            try {
-                if (auto win = xaml::Window::Current()) {
-                    if (auto content = win.Content()) {
-                        climbAndScan(content);
+        }
+        for (const auto& b : m_bindings) {
+            if (b && b->dispatcher) {
+                if (auto* grp = getOrAddGroup(b->dispatcher)) {
+                    if (b->primaryTextBlock) {
+                        grp->weakTbs.push_back(b->primaryTextBlock);
                     }
                 }
+            }
+        }
+    }
+
+    // 2. 観測済みグループが空のときのみ、最後の補助として GetDispatcher を試行（GetUiLayer / HitTest は使用しない）
+    if (groups.empty() && diag) {
+        try {
+            winrt::com_ptr<IInspectable> dispObj;
+            if (SUCCEEDED(diag->GetDispatcher(dispObj.put())) && dispObj) {
+                if (auto diagDispatcher = dispObj.try_as<coreui::CoreDispatcher>()) {
+                    getOrAddGroup(diagDispatcher);
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    if (groups.empty()) {
+        Logger::Warn(L"フォールバック探索: CoreDispatcher を取得できませんでした。");
+        return false;
+    }
+
+    for (const auto& group : groups) {
+        if (m_shuttingDown.load() || !group.dispatcher) {
+            continue;
+        }
+
+        auto weakFes = group.weakFes;
+        auto weakTbs = group.weakTbs;
+        auto runScan = [this, weakFes, weakTbs, dumpTree]() {
+            try {
+                auto scanSeedsWith = [&](auto&& scanFn) {
+                    std::unordered_set<void*> scannedRoots;
+                    auto climbAndScan = [&](const xaml::DependencyObject& startObj) {
+                        if (!startObj) return;
+                        try {
+                            if (auto fe = startObj.try_as<xaml::FrameworkElement>()) {
+                                if (auto xr = fe.XamlRoot()) {
+                                    if (auto content = xr.Content()) {
+                                        void* xrKey = winrt::get_abi(content);
+                                        if (scannedRoots.insert(xrKey).second) {
+                                            scanFn(content);
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        } catch (...) {
+                        }
+
+                        xaml::DependencyObject root = startObj;
+                        for (int guard = 0; guard < 64; ++guard) {
+                            auto parent = media::VisualTreeHelper::GetParent(root);
+                            if (!parent) break;
+                            root = parent;
+                        }
+                        void* rootKey = winrt::get_abi(root);
+                        if (scannedRoots.insert(rootKey).second) {
+                            scanFn(root);
+                        }
+                    };
+
+                    for (const auto& w : weakFes) {
+                        if (w) {
+                            if (auto s = w.get()) climbAndScan(s);
+                        }
+                    }
+                    for (const auto& w : weakTbs) {
+                        if (w) {
+                            if (auto s = w.get()) climbAndScan(s);
+                        }
+                    }
+                };
+
+                // 第 1 パス: 既知要素名・TargetElementName で探索
+                scanSeedsWith([this, dumpTree](const xaml::DependencyObject& root) {
+                    ScanSubtreeForClockOnUiThread(root, dumpTree);
+                });
+
+                // 第 2 パス: OS アップデート等で要素名が変わり 1 件もヒットしなかった場合、
+                // 現在時刻文字列を表示している TextBlock を自動検出する
+                if (!HasBindings()) {
+                    Logger::Info(L"既知の要素名で時計が見つからなかったため、現在時刻テキスト一致による自動検出を実行します。");
+                    scanSeedsWith([this](const xaml::DependencyObject& root) {
+                        ScanSubtreeByCurrentTimeOnUiThread(root);
+                    });
+                }
+            } catch (const winrt::hresult_error& e) {
+                Logger::Warn(L"フォールバック探索中に WinRT 例外: " + std::wstring(e.message().c_str()));
             } catch (...) {
             }
-        } catch (const winrt::hresult_error& e) {
-            Logger::Warn(L"フォールバック探索中に WinRT 例外: " + std::wstring(e.message().c_str()));
-        } catch (...) {
-        }
-    };
+        };
 
-    if (dispatcher.HasThreadAccess()) {
-        runScan();
-    } else {
-        HANDLE hDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        try {
-            auto selfStrong = shared_from_this();
-            dispatcher.RunAsync(coreui::CoreDispatcherPriority::Normal, [selfStrong, runScan, hDone]() {
-                runScan();
-                if (hDone) SetEvent(hDone);
-            });
-            if (hDone) {
-                WaitForSingleObject(hDone, 4000);
+        if (group.dispatcher.HasThreadAccess()) {
+            runScan();
+        } else {
+            auto sync = std::make_shared<UiSyncState>();
+            if (!sync->hDone) {
+                continue;
             }
-        } catch (...) {
-        }
-        if (hDone) {
-            CloseHandle(hDone);
+            try {
+                auto selfStrong = shared_from_this();
+                group.dispatcher.RunAsync(coreui::CoreDispatcherPriority::Normal, [selfStrong, runScan, sync]() {
+                    runScan();
+                    if (sync->hDone) {
+                        SetEvent(sync->hDone);
+                    }
+                });
+                WaitForSingleObject(sync->hDone, 4000);
+            } catch (...) {
+            }
         }
     }
 
     return HasBindings();
+}
+
+bool ClockVisualController::SearchClockElementAtPoint(
+    IXamlDiagnostics* /*diag*/,
+    POINT screenPt,
+    ElementSearchResult& outResult) {
+    outResult = {};
+    if (m_shuttingDown.load()) {
+        return false;
+    }
+
+    Logger::Info(
+        L"時計エリア要素調査を開始: pt=(" +
+        std::to_wstring(screenPt.x) + L", " + std::to_wstring(screenPt.y) + L")");
+
+    // 1. Win32 API でタスクバーと各 DesktopWindowContentBridge のスクリーン矩形を収集（スレッドセーフ）
+    const std::vector<TrayWindowInfo> trayInfos = CollectTaskbarWindowInfos();
+
+    // 2. XAML UI スレッド用の CoreDispatcher とシード要素群を収集（IXamlDiagnostics の各APIは一切呼ばない）
+    struct DispatcherGroup {
+        coreui::CoreDispatcher dispatcher{ nullptr };
+        void* dispatcherKey = nullptr;
+        std::vector<winrt::weak_ref<xaml::FrameworkElement>> weakFes;
+        std::vector<winrt::weak_ref<controls::TextBlock>> weakTbs;
+    };
+
+    std::vector<DispatcherGroup> groups;
+    auto getOrAddGroup = [&](const coreui::CoreDispatcher& disp) -> DispatcherGroup* {
+        if (!disp) return nullptr;
+        void* dispKey = winrt::get_abi(disp);
+        for (auto& g : groups) {
+            if (g.dispatcherKey == dispKey) {
+                return &g;
+            }
+        }
+        DispatcherGroup g;
+        g.dispatcher = disp;
+        g.dispatcherKey = dispKey;
+        groups.push_back(std::move(g));
+        return &groups.back();
+    };
+
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& b : m_bindings) {
+            if (b && b->dispatcher) {
+                if (auto* grp = getOrAddGroup(b->dispatcher)) {
+                    if (b->primaryTextBlock) {
+                        grp->weakTbs.push_back(b->primaryTextBlock);
+                    }
+                }
+            }
+        }
+        for (const auto& seed : m_observedSeeds) {
+            if (seed.dispatcher && seed.element) {
+                if (auto* grp = getOrAddGroup(seed.dispatcher)) {
+                    grp->weakFes.push_back(seed.element);
+                }
+            }
+        }
+    }
+
+    if (groups.empty()) {
+        Logger::Warn(L"時計エリア要素調査: 観測済み Dispatcher が見つかりませんでした。");
+        return false;
+    }
+
+    struct HitCandidate {
+        xaml::FrameworkElement fe{ nullptr };
+        double area = 0.0;
+        int depth = 0;
+    };
+
+    // 3. 各 CoreDispatcher の UI スレッド上で安全にビジュアルツリーを走査してクリック位置を特定する
+    for (const auto& group : groups) {
+        if (m_shuttingDown.load() || !group.dispatcher) {
+            continue;
+        }
+
+        auto state = std::make_shared<UiPointSearchState>();
+        if (!state->hDone) {
+            continue;
+        }
+
+        auto weakFes = group.weakFes;
+        auto weakTbs = group.weakTbs;
+        auto selfStrong = shared_from_this();
+
+        auto inspectOnUi = [selfStrong, state, weakFes, weakTbs, trayInfos, screenPt]() {
+            try {
+                // 3-1. シード要素群から公式の XamlRoot コンテンツ（不可時のみ親ルート）を重複排除して集める
+                std::vector<xaml::FrameworkElement> roots;
+                std::unordered_set<void*> seenRoots;
+                auto addRootCandidate = [&](const xaml::DependencyObject& obj) {
+                    if (!obj) return;
+                    try {
+                        if (auto fe = obj.try_as<xaml::FrameworkElement>()) {
+                            if (auto xr = fe.XamlRoot()) {
+                                if (auto content = xr.Content()) {
+                                    if (auto xrFe = content.try_as<xaml::FrameworkElement>()) {
+                                        void* key = winrt::get_abi(xrFe);
+                                        if (seenRoots.insert(key).second) {
+                                            roots.push_back(xrFe);
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    } catch (...) {
+                    }
+
+                    xaml::DependencyObject cur = obj;
+                    for (int guard = 0; guard < 64; ++guard) {
+                        auto p = media::VisualTreeHelper::GetParent(cur);
+                        if (!p) break;
+                        cur = p;
+                    }
+                    if (auto rootFe = cur.try_as<xaml::FrameworkElement>()) {
+                        void* key = winrt::get_abi(rootFe);
+                        if (seenRoots.insert(key).second) {
+                            roots.push_back(rootFe);
+                        }
+                    }
+                };
+
+                for (const auto& w : weakFes) {
+                    if (w) {
+                        if (auto s = w.get()) addRootCandidate(s);
+                    }
+                }
+                for (const auto& w : weakTbs) {
+                    if (w) {
+                        if (auto s = w.get()) addRootCandidate(s);
+                    }
+                }
+
+                // 3-2. 各ルートを物理矩形 (DesktopWindowContentBridge) と対応付けてクリック位置の要素を収集
+                std::vector<HitCandidate> allHits;
+                for (const auto& rootFe : roots) {
+                    if (!rootFe) continue;
+
+                    double scale = 1.0;
+                    double rootW = rootFe.ActualWidth();
+                    double rootH = rootFe.ActualHeight();
+                    try {
+                        if (auto xr = rootFe.XamlRoot()) {
+                            const double xrScale = xr.RasterizationScale();
+                            if (xrScale > 0.1) scale = xrScale;
+                            const auto sz = xr.Size();
+                            if (sz.Width > 0.0f && sz.Height > 0.0f) {
+                                rootW = sz.Width;
+                                rootH = sz.Height;
+                            }
+                        }
+                    } catch (...) {
+                    }
+
+                    const int expectedPxW = static_cast<int>(std::round(rootW * scale));
+                    const int expectedPxH = static_cast<int>(std::round(rootH * scale));
+
+                    bool hasOrigin = false;
+                    RECT matchedRect{};
+                    int bestSizeDiff = (std::numeric_limits<int>::max)();
+                    UINT fallbackDpi = 96;
+
+                    // まず DesktopWindowContentBridge の子矩形から、クリック点を含みかつサイズが一致するものを優先
+                    for (const auto& info : trayInfos) {
+                        for (const RECT& brc : info.bridgeRects) {
+                            if (!PtInRect(&brc, screenPt)) continue;
+                            const int bw = brc.right - brc.left;
+                            const int bh = brc.bottom - brc.top;
+                            const int diff = std::abs(bw - expectedPxW) + std::abs(bh - expectedPxH);
+                            if (expectedPxW > 0 && expectedPxH > 0) {
+                                if (!hasOrigin || diff < bestSizeDiff) {
+                                    hasOrigin = true;
+                                    matchedRect = brc;
+                                    bestSizeDiff = diff;
+                                    fallbackDpi = info.dpi;
+                                }
+                            } else if (!hasOrigin) {
+                                hasOrigin = true;
+                                matchedRect = brc;
+                                fallbackDpi = info.dpi;
+                            }
+                        }
+                    }
+
+                    // DesktopWindowContentBridge が見つからなければタスクバー本体の矩形でフォールバック
+                    if (!hasOrigin) {
+                        for (const auto& info : trayInfos) {
+                            if (PtInRect(&info.trayRect, screenPt)) {
+                                hasOrigin = true;
+                                matchedRect = info.trayRect;
+                                fallbackDpi = info.dpi;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!hasOrigin) {
+                        continue;
+                    }
+
+                    if (scale == 1.0 && fallbackDpi != 96 && fallbackDpi > 0) {
+                        try {
+                            if (!rootFe.XamlRoot()) {
+                                scale = static_cast<double>(fallbackDpi) / 96.0;
+                            }
+                        } catch (...) {
+                        }
+                    }
+
+                    const double dipX = static_cast<double>(screenPt.x - matchedRect.left) / scale;
+                    const double dipY = static_cast<double>(screenPt.y - matchedRect.top) / scale;
+
+                    auto collectHits = [&](auto&& selfRef, const xaml::DependencyObject& node, int depth) -> void {
+                        if (!node) return;
+                        try {
+                            if (auto fe = node.try_as<xaml::FrameworkElement>()) {
+                                if (fe.Visibility() != xaml::Visibility::Visible) {
+                                    return;
+                                }
+                                const double w = fe.ActualWidth();
+                                const double h = fe.ActualHeight();
+                                if (w > 0.0 && h > 0.0) {
+                                    auto gt = fe.TransformToVisual(nullptr);
+                                    if (gt) {
+                                        const auto tl = gt.TransformPoint(winrt::Windows::Foundation::Point{ 0.0f, 0.0f });
+                                        if (dipX >= tl.X - 2.0 && dipX <= tl.X + w + 2.0 &&
+                                            dipY >= tl.Y - 2.0 && dipY <= tl.Y + h + 2.0) {
+                                            allHits.push_back(HitCandidate{ fe, w * h, depth });
+                                        }
+                                    }
+                                }
+                            }
+
+                            const int32_t count = media::VisualTreeHelper::GetChildrenCount(node);
+                            for (int32_t i = 0; i < count; ++i) {
+                                auto child = media::VisualTreeHelper::GetChild(node, i);
+                                selfRef(selfRef, child, depth + 1);
+                            }
+                        } catch (...) {
+                        }
+                    };
+
+                    collectHits(collectHits, rootFe, 0);
+                }
+
+                if (allHits.empty()) {
+                    return;
+                }
+
+                // 3-3. 最も時計として適切な要素を選出（UClock 接続済み・未接続の両方に対応）
+                controls::TextBlock bestTb{ nullptr };
+                double bestTbArea = (std::numeric_limits<double>::max)();
+                bool bestTbIsTime = false;
+
+                auto considerNamedTb = [&](const controls::TextBlock& tb, double area) {
+                    if (!tb) return;
+                    const std::wstring nm = tb.Name().c_str();
+                    if (nm.empty()) return;
+                    const std::wstring txt = tb.Text().c_str();
+                    const bool isTime = TextLooksLikeCurrentClockTime(txt);
+                    if (!bestTb ||
+                        (isTime && !bestTbIsTime) ||
+                        (isTime == bestTbIsTime && area < bestTbArea)) {
+                        bestTb = tb;
+                        bestTbArea = area;
+                        bestTbIsTime = isTime;
+                    }
+                };
+
+                // (a) 直接ヒットした名前付き TextBlock を最優先
+                for (const auto& hc : allHits) {
+                    if (auto tb = hc.fe.try_as<controls::TextBlock>()) {
+                        considerNamedTb(tb, hc.area);
+                    }
+                }
+
+                // (b) UClock が挿入した無名アイコン/TextBlock 等の上をクリックした場合は親コンテナ内の名前付き TextBlock を探す
+                if (!bestTb) {
+                    for (const auto& hc : allHits) {
+                        if (!hc.fe.try_as<controls::TextBlock>()) continue;
+                        xaml::DependencyObject cur = media::VisualTreeHelper::GetParent(hc.fe);
+                        for (int up = 0; up < 4 && cur; ++up) {
+                            if (IsStopParentBoundary(cur)) break;
+                            std::vector<controls::TextBlock> siblingTbs;
+                            selfStrong->CollectTextBlocks(cur, siblingTbs);
+                            for (const auto& stb : siblingTbs) {
+                                const double sArea = stb.ActualWidth() * stb.ActualHeight();
+                                considerNamedTb(stb, sArea > 0.0 ? sArea : 1e9);
+                            }
+                            if (bestTb) break;
+                            cur = media::VisualTreeHelper::GetParent(cur);
+                        }
+                        if (bestTb) break;
+                    }
+                }
+
+                // (c) 名前付き TextBlock が見つからなかった場合、無名 TextBlock または最小面積の FrameworkElement 配下から探す
+                xaml::FrameworkElement bestFe{ nullptr };
+                if (!bestTb) {
+                    double minFeArea = (std::numeric_limits<double>::max)();
+                    for (const auto& hc : allHits) {
+                        if (auto tb = hc.fe.try_as<controls::TextBlock>()) {
+                            const std::wstring txt = tb.Text().c_str();
+                            const bool isTime = TextLooksLikeCurrentClockTime(txt);
+                            if (!bestTb ||
+                                (isTime && !bestTbIsTime) ||
+                                (isTime == bestTbIsTime && !txt.empty() && std::wstring(bestTb.Text().c_str()).empty()) ||
+                                (isTime == bestTbIsTime && hc.area < bestTbArea)) {
+                                bestTb = tb;
+                                bestTbArea = hc.area;
+                                bestTbIsTime = isTime;
+                            }
+                        }
+                        if (hc.area < minFeArea) {
+                            minFeArea = hc.area;
+                            bestFe = hc.fe;
+                        }
+                    }
+
+                    if (!bestTb && bestFe) {
+                        std::vector<controls::TextBlock> childrenTbs;
+                        selfStrong->CollectTextBlocks(bestFe, childrenTbs);
+                        for (const auto& ctb : childrenTbs) {
+                            const std::wstring nm = ctb.Name().c_str();
+                            const std::wstring txt = ctb.Text().c_str();
+                            const bool isTime = TextLooksLikeCurrentClockTime(txt);
+                            const bool hasName = !nm.empty();
+                            const bool curHasName = bestTb && !std::wstring(bestTb.Name().c_str()).empty();
+                            if (!bestTb ||
+                                (hasName && !curHasName) ||
+                                (hasName == curHasName && isTime && !bestTbIsTime) ||
+                                (hasName == curHasName && isTime == bestTbIsTime && !txt.empty() && std::wstring(bestTb.Text().c_str()).empty())) {
+                                bestTb = ctb;
+                                bestTbIsTime = isTime;
+                            }
+                        }
+                    }
+                }
+
+                if (!bestTb && !bestFe) {
+                    return;
+                }
+
+                ElementSearchResult localRes;
+                xaml::DependencyObject baseNode = bestTb
+                    ? bestTb.as<xaml::DependencyObject>()
+                    : bestFe.as<xaml::DependencyObject>();
+                if (bestTb) {
+                    localRes.sampleText = bestTb.Text().c_str();
+                    localRes.elementName = bestTb.Name().c_str();
+                    localRes.elementType = winrt::get_class_name(bestTb).c_str();
+                } else if (bestFe) {
+                    localRes.elementName = bestFe.Name().c_str();
+                    localRes.elementType = winrt::get_class_name(bestFe).c_str();
+                }
+
+                // TargetElementName に最適な識別子を選出（要素名優先 -> 親の要素名 -> 親の固有型名）
+                if (!localRes.elementName.empty()) {
+                    localRes.targetValue = localRes.elementName;
+                } else {
+                    xaml::DependencyObject cur = baseNode;
+                    std::wstring fallbackUniqueType;
+                    for (int depth = 0; depth < 8 && cur; ++depth) {
+                        if (IsStopParentBoundary(cur)) break;
+                        if (auto fe = cur.try_as<xaml::FrameworkElement>()) {
+                            const std::wstring nm = fe.Name().c_str();
+                            if (!nm.empty()) {
+                                localRes.targetValue = nm;
+                                if (localRes.elementName.empty()) {
+                                    localRes.elementName = nm;
+                                }
+                                break;
+                            }
+                        }
+                        const std::wstring ty = winrt::get_class_name(cur).c_str();
+                        if (fallbackUniqueType.empty() && !ty.empty() && !IsGenericXamlLayoutType(ty)) {
+                            fallbackUniqueType = ty;
+                        }
+                        cur = media::VisualTreeHelper::GetParent(cur);
+                    }
+                    if (localRes.targetValue.empty() && !fallbackUniqueType.empty()) {
+                        const size_t dotPos = fallbackUniqueType.find_last_of(L'.');
+                        localRes.targetValue = (dotPos != std::wstring::npos)
+                            ? fallbackUniqueType.substr(dotPos + 1)
+                            : fallbackUniqueType;
+                    }
+                }
+
+                localRes.found = !localRes.targetValue.empty();
+                state->result = std::move(localRes);
+            } catch (...) {
+            }
+        };
+
+        if (group.dispatcher.HasThreadAccess()) {
+            inspectOnUi();
+        } else {
+            try {
+                group.dispatcher.RunAsync(coreui::CoreDispatcherPriority::Normal, [inspectOnUi, state]() {
+                    inspectOnUi();
+                    if (state->hDone) {
+                        SetEvent(state->hDone);
+                    }
+                });
+                WaitForSingleObject(state->hDone, 3000);
+            } catch (...) {
+            }
+        }
+
+        if (state->result.found) {
+            Logger::Info(
+                L"時計エリア要素調査完了: target=" + state->result.targetValue +
+                L", type=" + state->result.elementType);
+            outResult = std::move(state->result);
+            return true;
+        }
+    }
+
+    Logger::Info(L"時計エリア要素調査: 該当する要素が見つかりませんでした。");
+    return false;
 }
 
 void ClockVisualController::CollectTextBlocks(
@@ -1116,6 +1821,10 @@ void ClockVisualController::TryAttachElementOnUiThread(
                     const int delta = args.GetCurrentPoint(nullptr).Properties().MouseWheelDelta();
                     if (delta != 0) {
                         args.Handled(true);
+                        {
+                            std::lock_guard<std::mutex> lock(self->m_mutex);
+                            self->m_qa.lastXamlWheelTime = std::chrono::steady_clock::now();
+                        }
                         self->HandleWheelInput(delta, latestCfg);
                     }
                 } catch (...) {
@@ -1366,6 +2075,21 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
             m_qa.caffeineEnabled = false;
             m_qa.caffeineHasDeadline = false;
             fireCaffeineAutoOff = true;
+        }
+
+        // 0.5 チャージバースト演出の時間満了をモードに関わらず必ずチェックし、永続ロックを防止
+        if (m_qa.chargeBurstActive) {
+            constexpr double kBurstDurationMs = 320.0;
+            const double elapsedMs = static_cast<double>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - m_qa.chargeBurstStartTime).count());
+            if (elapsedMs >= kBurstDurationMs) {
+                m_qa.chargeBurstActive = false;
+                if (m_qa.dialMode == DialMode::ChargeAction) {
+                    m_qa.dialMode = DialMode::Origin;
+                    m_qa.chargeDelta = 0;
+                }
+            }
         }
 
         // 1. カウントダウン満了チェック
@@ -1774,6 +2498,7 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
             if (!binding.chargeOverlayWasVisible) {
                 binding.chargeOverlayWasVisible = true;
                 binding.displayedChargeScale = kMinScale;
+                binding.hasCachedBurstAccent = false;
             }
 
             double finalScale = binding.displayedChargeScale;
@@ -1783,7 +2508,11 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
                 finalScale = 1.0 + 2.2 * easeOut;
                 const double burstOpacity = (t < 0.18) ? 1.0 : std::max(0.0, 1.0 - (t - 0.18) / 0.82);
 
-                winrt::Windows::UI::Color burstCol = GetEffectiveAccentColor(cfg);
+                if (!binding.hasCachedBurstAccent) {
+                    binding.cachedBurstAccent = GetEffectiveAccentColor(cfg);
+                    binding.hasCachedBurstAccent = true;
+                }
+                winrt::Windows::UI::Color burstCol = binding.cachedBurstAccent;
                 if (overlayChargeKind == ChargeKind::Caffeine) {
                     burstCol = burstCaffeineOn
                         ? winrt::Windows::UI::Color{ 255, 255, 140, 0 }
@@ -2205,25 +2934,7 @@ void ClockVisualController::RequestStartEyedropper(int slotIndex, bool hasClockE
 
     // 時計クリック例外判定用の物理スクリーン矩形を算出
     RECT clockRc{};
-    bool validClockRc = false;
-    if (hasClockException) {
-        POINT pt{};
-        if (GetCursorPos(&pt)) {
-            HWND hTray = FindWindowW(L"Shell_TrayWnd", nullptr);
-            RECT trayRc{};
-            UINT dpi = 96;
-            if (hTray && GetWindowRect(hTray, &trayRc)) {
-                dpi = GetDpiForWindow(hTray);
-                if (dpi == 0) dpi = 96;
-                const int halfW = std::max(36, static_cast<int>(std::round(slotW * 0.60 * dpi / 96.0)));
-                clockRc.left = std::max(trayRc.left, pt.x - halfW);
-                clockRc.right = std::min(trayRc.right, pt.x + halfW);
-                clockRc.top = trayRc.top;
-                clockRc.bottom = trayRc.bottom;
-                validClockRc = (clockRc.right > clockRc.left && clockRc.bottom > clockRc.top);
-            }
-        }
-    }
+    const bool validClockRc = hasClockException && EstimateClockScreenRectAtCursor(slotW, clockRc);
 
     SyncHintTooltip(L"");
     RefreshAllBindingsOnUiThread();
@@ -2255,6 +2966,11 @@ void ClockVisualController::NotifyEyedropperResult(int resultMode, int slotIndex
         m_qa.eyedropperOverlayActive = false;
         m_qa.dialMode = DialMode::Origin;
         m_qa.wheelDeltaAccum = 0;
+        if (resultMode == 0 && m_qa.dialDirection != 0) {
+            // パレット1から逆戻しキャンセルした余韻で反対方向アクションへ突き抜けるのを防止
+            m_qa.originStopBlockedDir = -m_qa.dialDirection;
+            m_qa.originStopUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+        }
         if (resultMode != 0 && !hexText.empty()) {
             if (resultMode == 1) {
                 const int idx = std::clamp(slotIndex, 0, kColorPaletteSlots - 1);
@@ -2312,6 +3028,13 @@ void ClockVisualController::HandleWheelInput(int delta, const UClockConfig& cfg)
         kMaxSnippetSlots);
     const int dir = (delta > 0) ? 1 : -1;
     const int absDelta = std::abs(delta);
+    auto accumulateWithReverseReset = [](int& accum, int signedDelta) {
+        if (signedDelta == 0) return;
+        if ((accum > 0 && signedDelta < 0) || (accum < 0 && signedDelta > 0)) {
+            accum = 0;
+        }
+        accum += signedDelta;
+    };
 
     std::wstring shortcutToFire;
     bool caffeineStateChanged = false;
@@ -2322,6 +3045,7 @@ void ClockVisualController::HandleWheelInput(int delta, const UClockConfig& cfg)
     auto tryTriggerCharge = [&](ChargeKind kind) {
         m_qa.chargeDelta = threshold;
         m_qa.chargeLockedUntilExit = cfg.chargePreventRepeat;
+        m_qa.chargeLockedDir = cfg.chargePreventRepeat ? m_qa.dialDirection : 0;
         m_qa.chargeBurstActive = true;
         m_qa.burstChargeKind = kind;
         m_qa.chargeBurstStartTime = std::chrono::steady_clock::now();
@@ -2349,49 +3073,100 @@ void ClockVisualController::HandleWheelInput(int delta, const UClockConfig& cfg)
         m_qa.feedbackText.clear();
         m_qa.feedbackHasColorDot = false;
 
+        bool blockedAtOrigin = false;
+        auto enterOriginWithStopper = [&](int blockDir) {
+            m_qa.dialMode = DialMode::Origin;
+            m_qa.wheelDeltaAccum = 0;
+            m_qa.originStopBlockedDir = blockDir;
+            m_qa.originStopUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+        };
+
+        const bool chargeDirLocked =
+            cfg.chargePreventRepeat &&
+            m_qa.chargeLockedUntilExit &&
+            (m_qa.chargeLockedDir == 0 || m_qa.chargeLockedDir == dir);
+
         if (m_qa.dialMode == DialMode::Origin) {
-            const WheelActionKind target = (dir > 0) ? upAct : downAct;
-            if (target == WheelActionKind::Timer) {
-                m_qa.dialDirection = dir;
-                m_qa.wheelDeltaAccum = 0;
-                if (m_qa.timerRunning) {
-                    m_qa.dialMode = DialMode::InspectRemaining;
-                    m_qa.lastInspectClickTick = 0;
+            const auto now = std::chrono::steady_clock::now();
+            if (m_qa.originStopBlockedDir != 0) {
+                if (dir == m_qa.originStopBlockedDir && now < m_qa.originStopUntil) {
+                    // 連続スワイプの余韻が続いている間は原点でピタッと止め続ける（スライディング延長）
+                    m_qa.originStopUntil = now + std::chrono::milliseconds(260);
+                    m_qa.wheelDeltaAccum = 0;
+                    blockedAtOrigin = true;
                 } else {
-                    m_qa.dialMode = DialMode::SelectTimer;
-                    m_qa.dialMinutes = step;
+                    m_qa.originStopBlockedDir = 0;
                 }
-            } else if (target == WheelActionKind::Snippet) {
-                m_qa.dialDirection = dir;
-                m_qa.wheelDeltaAccum = 0;
-                m_qa.dialMode = DialMode::SelectSnippet;
-                m_qa.snippetIndex = 0;
-                m_qa.snippetCopiedHintUntil = {};
-            } else if (target == WheelActionKind::Shortcut || target == WheelActionKind::Caffeine) {
-                if (!m_qa.chargeBurstActive && !(cfg.chargePreventRepeat && m_qa.chargeLockedUntilExit)) {
-                    const ChargeKind kind = (target == WheelActionKind::Caffeine)
-                        ? ChargeKind::Caffeine
-                        : ChargeKind::Shortcut;
-                    m_qa.dialDirection = dir;
-                    m_qa.dialMode = DialMode::ChargeAction;
-                    m_qa.activeChargeKind = kind;
-                    m_qa.chargeDelta = absDelta;
-                    if (m_qa.chargeDelta >= threshold) {
-                        tryTriggerCharge(kind);
+            }
+
+            if (!blockedAtOrigin) {
+                const WheelActionKind target = (dir > 0) ? upAct : downAct;
+                if (target == WheelActionKind::Shortcut || target == WheelActionKind::Caffeine) {
+                    // チャージ式は細かい delta（高精度タッチパッド含む）をそのまま累積する
+                    m_qa.wheelDeltaAccum = 0;
+                    if (!m_qa.chargeBurstActive && !chargeDirLocked) {
+                        const ChargeKind kind = (target == WheelActionKind::Caffeine)
+                            ? ChargeKind::Caffeine
+                            : ChargeKind::Shortcut;
+                        m_qa.dialDirection = dir;
+                        m_qa.dialMode = DialMode::ChargeAction;
+                        m_qa.activeChargeKind = kind;
+                        m_qa.chargeDelta = absDelta;
+                        if (m_qa.chargeDelta >= threshold) {
+                            tryTriggerCharge(kind);
+                        }
                     }
+                } else if (target != WheelActionKind::None) {
+                    // ステップ式（タイマー・定型テキスト・スポイト）は累積絶対値 120 で 1 ピッチ確定（余りは保持）
+                    accumulateWithReverseReset(m_qa.wheelDeltaAccum, delta);
+                    if (std::abs(m_qa.wheelDeltaAccum) >= 120) {
+                        const int rem = std::abs(m_qa.wheelDeltaAccum) - 120;
+                        if (target == WheelActionKind::Timer) {
+                            m_qa.dialDirection = dir;
+                            if (m_qa.timerRunning) {
+                                m_qa.wheelDeltaAccum = 0;
+                                m_qa.dialMode = DialMode::InspectRemaining;
+                                m_qa.lastInspectClickTick = 0;
+                            } else {
+                                m_qa.dialMode = DialMode::SelectTimer;
+                                m_qa.dialMinutes = step;
+                                m_qa.wheelDeltaAccum = rem;
+                                while (m_qa.wheelDeltaAccum >= 120) {
+                                    m_qa.wheelDeltaAccum -= 120;
+                                    m_qa.dialMinutes = std::min(180, m_qa.dialMinutes + step);
+                                }
+                            }
+                        } else if (target == WheelActionKind::Snippet) {
+                            m_qa.dialDirection = dir;
+                            m_qa.dialMode = DialMode::SelectSnippet;
+                            m_qa.snippetIndex = 0;
+                            m_qa.snippetCopiedHintUntil = {};
+                            m_qa.wheelDeltaAccum = rem;
+                            while (m_qa.wheelDeltaAccum >= 120) {
+                                m_qa.wheelDeltaAccum -= 120;
+                                if (m_qa.snippetIndex + 1 < slotCount) {
+                                    ++m_qa.snippetIndex;
+                                } else if (cfg.snippetLoop && slotCount > 1) {
+                                    m_qa.snippetIndex = 0;
+                                }
+                            }
+                        } else if (target == WheelActionKind::Eyedropper) {
+                            // スポイト方向へスクロールした瞬間に自動で抽出モード（オーバーレイ）を開始する
+                            m_qa.dialDirection = dir;
+                            m_qa.wheelDeltaAccum = 0;
+                            m_qa.dialMode = DialMode::SelectEyedropper;
+                            m_qa.paletteIndex = 0;
+                            startEyedropperNow = true;
+                            startEyedropperDir = dir;
+                        }
+                    }
+                } else {
+                    m_qa.wheelDeltaAccum = 0;
                 }
-            } else if (target == WheelActionKind::Eyedropper) {
-                // スポイト方向へスクロールした瞬間に自動で抽出モード（オーバーレイ）を開始する
-                m_qa.dialDirection = dir;
-                m_qa.wheelDeltaAccum = 0;
-                m_qa.dialMode = DialMode::SelectEyedropper;
-                m_qa.paletteIndex = 0;
-                startEyedropperNow = true;
-                startEyedropperDir = dir;
             }
         } else if (m_qa.dialMode == DialMode::SelectTimer) {
-            const bool sameDir = (dir == m_qa.dialDirection);
-            m_qa.wheelDeltaAccum += sameDir ? absDelta : -absDelta;
+            const int signedDelta = (dir == m_qa.dialDirection) ? absDelta : -absDelta;
+            accumulateWithReverseReset(m_qa.wheelDeltaAccum, signedDelta);
             while (m_qa.wheelDeltaAccum >= 120) {
                 m_qa.wheelDeltaAccum -= 120;
                 m_qa.dialMinutes = std::min(180, m_qa.dialMinutes + step);
@@ -2401,21 +3176,24 @@ void ClockVisualController::HandleWheelInput(int delta, const UClockConfig& cfg)
                 if (m_qa.dialMinutes > step) {
                     m_qa.dialMinutes -= step;
                 } else {
-                    m_qa.dialMode = DialMode::Origin;
                     m_qa.dialMinutes = 0;
-                    m_qa.wheelDeltaAccum = 0;
+                    enterOriginWithStopper(dir);
                     break;
                 }
             }
         } else if (m_qa.dialMode == DialMode::InspectRemaining) {
             if (dir != m_qa.dialDirection) {
-                m_qa.dialMode = DialMode::Origin;
-                m_qa.lastInspectClickTick = 0;
+                accumulateWithReverseReset(m_qa.wheelDeltaAccum, -absDelta);
+                if (m_qa.wheelDeltaAccum <= -120) {
+                    m_qa.lastInspectClickTick = 0;
+                    enterOriginWithStopper(dir);
+                }
+            } else {
                 m_qa.wheelDeltaAccum = 0;
             }
         } else if (m_qa.dialMode == DialMode::SelectSnippet) {
-            const bool sameDir = (dir == m_qa.dialDirection);
-            m_qa.wheelDeltaAccum += sameDir ? absDelta : -absDelta;
+            const int signedDelta = (dir == m_qa.dialDirection) ? absDelta : -absDelta;
+            accumulateWithReverseReset(m_qa.wheelDeltaAccum, signedDelta);
             while (m_qa.wheelDeltaAccum >= 120) {
                 m_qa.wheelDeltaAccum -= 120;
                 m_qa.snippetCopiedHintUntil = {};
@@ -2431,25 +3209,28 @@ void ClockVisualController::HandleWheelInput(int delta, const UClockConfig& cfg)
                 if (m_qa.snippetIndex > 0) {
                     --m_qa.snippetIndex;
                 } else {
-                    m_qa.dialMode = DialMode::Origin;
-                    m_qa.wheelDeltaAccum = 0;
+                    enterOriginWithStopper(dir);
                     break;
                 }
             }
         } else if (m_qa.dialMode == DialMode::ChargeAction) {
-            if (!m_qa.chargeBurstActive && !(cfg.chargePreventRepeat && m_qa.chargeLockedUntilExit)) {
+            if (!m_qa.chargeBurstActive && !chargeDirLocked) {
                 const bool sameDir = (dir == m_qa.dialDirection);
                 m_qa.chargeDelta += sameDir ? absDelta : -absDelta;
                 if (m_qa.chargeDelta <= 0) {
                     m_qa.chargeDelta = 0;
-                    m_qa.dialMode = DialMode::Origin;
                     m_qa.activeChargeKind = ChargeKind::None;
+                    enterOriginWithStopper(dir);
                 } else if (m_qa.chargeDelta >= threshold) {
                     tryTriggerCharge(m_qa.activeChargeKind);
                 }
             }
         } else if (m_qa.dialMode == DialMode::SelectEyedropper) {
             // 稼働中のパレット切替・逆戻しキャンセルはローダー側スポイトフックで処理する
+        }
+
+        if (blockedAtOrigin) {
+            return;
         }
     }
 
@@ -2468,12 +3249,19 @@ void ClockVisualController::HandleWheelInput(int delta, const UClockConfig& cfg)
 
 void ClockVisualController::HandlePointerEntered() {
     bool shouldWakeTick = false;
+    double slotW = 100.0;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_qa.pointerOverClock = true;
         m_qa.hoverStartTime = std::chrono::steady_clock::now();
         shouldWakeTick = m_qa.caffeineEnabled;
+        if (!m_bindings.empty() && m_bindings.front() && m_bindings.front()->fixedSlotWidth > 20.0) {
+            slotW = m_bindings.front()->fixedSlotWidth;
+        }
     }
+    RECT hoverRc{};
+    const bool validRc = EstimateClockScreenRectAtCursor(slotW, hoverRc);
+    SendClockHoverStateToLoader(true, validRc ? &hoverRc : nullptr);
     if (shouldWakeTick) {
         RefreshAllBindingsOnUiThread();
     }
@@ -2488,10 +3276,14 @@ void ClockVisualController::HandlePointerExited() {
         // カーソル離脱でチャージ発火ロックを解除し、通常時計へ自動復帰
         // ※ スポイトオーバーレイ稼働中はパレット表示を維持するため Origin へ戻さない
         m_qa.chargeLockedUntilExit = false;
+        m_qa.chargeLockedDir = 0;
         m_qa.chargeBurstActive = false;
         m_qa.chargeDelta = 0;
         m_qa.activeChargeKind = ChargeKind::None;
         m_qa.wheelDeltaAccum = 0;
+        m_qa.pendingTouchpadDelta = 0;
+        m_qa.originStopBlockedDir = 0;
+        m_qa.originStopUntil = {};
         if (!m_qa.eyedropperOverlayActive && (m_qa.dialMode != DialMode::Origin || m_qa.caffeineEnabled)) {
             m_qa.dialMode = DialMode::Origin;
             m_qa.dialMinutes = 0;
@@ -2500,6 +3292,7 @@ void ClockVisualController::HandlePointerExited() {
             changed = true;
         }
     }
+    SendClockHoverStateToLoader(false);
     if (changed) {
         RefreshAllBindingsOnUiThread();
     }
@@ -2528,6 +3321,91 @@ LRESULT CALLBACK ClockVisualController::UiThreadMouseHookProc(int nCode, WPARAM 
         }
     }
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
+}
+
+void ClockVisualController::NotifyTouchpadWheel(int delta) {
+    if (m_shuttingDown.load() || delta == 0) {
+        return;
+    }
+
+    coreui::CoreDispatcher disp{ nullptr };
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_qa.eyedropperOverlayActive) {
+            return;
+        }
+        // XAML PointerWheelChanged が直近 100ms 以内に処理済みなら二重発火を防止する
+        const auto now = std::chrono::steady_clock::now();
+        if (m_qa.lastXamlWheelTime.time_since_epoch().count() != 0 &&
+            (now - m_qa.lastXamlWheelTime) < std::chrono::milliseconds(100)) {
+            return;
+        }
+
+        // 高頻度 120Hz パケットを UI スレッドキューへ溢れさせないよう 1 本の RunAsync へ合体する
+        m_qa.pendingTouchpadDelta += delta;
+        if (m_qa.touchpadDispatchPending) {
+            return;
+        }
+        for (const auto& b : m_bindings) {
+            if (b && b->dispatcher) {
+                disp = b->dispatcher;
+                break;
+            }
+        }
+        if (!disp) {
+            m_qa.pendingTouchpadDelta = 0;
+            return;
+        }
+        m_qa.touchpadDispatchPending = true;
+    }
+
+    auto weakSelf = weak_from_this();
+    try {
+        disp.RunAsync(coreui::CoreDispatcherPriority::Normal, [weakSelf]() {
+            auto self = weakSelf.lock();
+            if (!self) return;
+
+            int batchedDelta = 0;
+            bool eyedropperActive = false;
+            {
+                std::lock_guard<std::mutex> lock(self->m_mutex);
+                batchedDelta = self->m_qa.pendingTouchpadDelta;
+                self->m_qa.pendingTouchpadDelta = 0;
+                self->m_qa.touchpadDispatchPending = false;
+                eyedropperActive = self->m_qa.eyedropperOverlayActive;
+            }
+            if (!eyedropperActive && batchedDelta != 0) {
+                self->TryHandleUiThreadMouseWheel(batchedDelta);
+            }
+        });
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_qa.touchpadDispatchPending = false;
+        m_qa.pendingTouchpadDelta = 0;
+    }
+}
+
+bool ClockVisualController::TryHandleUiThreadMouseWheel(int delta) {
+    if (m_shuttingDown.load() || delta == 0) {
+        return false;
+    }
+
+    DialMode dialMode = DialMode::Origin;
+    UClockConfig latestCfg;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        dialMode = m_qa.dialMode;
+        latestCfg = m_config;
+    }
+
+    const bool upEnabled = ParseWheelActionKind(latestCfg.wheelUpAction) != WheelActionKind::None;
+    const bool downEnabled = ParseWheelActionKind(latestCfg.wheelDownAction) != WheelActionKind::None;
+    if (!upEnabled && !downEnabled && dialMode == DialMode::Origin) {
+        return false;
+    }
+
+    HandleWheelInput(delta, latestCfg);
+    return true;
 }
 
 bool ClockVisualController::TryConsumeLeftMouseDown() {
@@ -2832,6 +3710,13 @@ void ClockVisualController::ShowContextMenuOnUiThread(
             self->RequestReloadConfig();
         }
     };
+    cbs.onSearchClockElement = []() {
+        HANDLE hEvt = OpenEventW(EVENT_MODIFY_STATE, FALSE, ipc::kStartElementSearchEventName);
+        if (hEvt) {
+            SetEvent(hEvt);
+            CloseHandle(hEvt);
+        }
+    };
     cbs.onCopySnippet = [weakSelf = weak_from_this()](int slotIdx) {
         if (auto self = weakSelf.lock()) {
             UClockConfig cfg;
@@ -2931,6 +3816,15 @@ void ClockVisualController::ShowContextMenuOnUiThread(
             if (cb) cb();
         });
         items.Append(reloadConfigItem);
+
+        controls::MenuFlyoutItem searchElementItem;
+        searchElementItem.Text(L"時計エリアの要素名を調べる");
+        searchElementItem.Icon(MakeFluentMenuIcon(L"\uE721")); // Search
+        searchElementItem.Visibility(initialAdvVis);
+        searchElementItem.Click([cb = cbs.onSearchClockElement](const auto&, const auto&) {
+            if (cb) cb();
+        });
+        items.Append(searchElementItem);
 
         const bool hasAnyActionItem =
             cbs.showSnippet ||
@@ -3107,11 +4001,12 @@ void ClockVisualController::ShowContextMenuOnUiThread(
 
         // 8. 終了（Shift 押下時はエクスプローラー再起動付き終了へリアルタイム切替）
         controls::MenuFlyoutItem exitItem;
-        auto applyShiftMode = [advSep, openConfigItem, reloadConfigItem, exitItem](bool shiftDown) {
+        auto applyShiftMode = [advSep, openConfigItem, reloadConfigItem, searchElementItem, exitItem](bool shiftDown) {
             const auto vis = shiftDown ? xaml::Visibility::Visible : xaml::Visibility::Collapsed;
             advSep.Visibility(vis);
             openConfigItem.Visibility(vis);
             reloadConfigItem.Visibility(vis);
+            searchElementItem.Visibility(vis);
             if (shiftDown) {
                 exitItem.Text(L"UClock 終了＋エクスプローラー再起動");
                 exitItem.Icon(MakeFluentMenuIcon(L"\uE777")); // UpdateRestore / Restart
@@ -3204,6 +4099,7 @@ void ClockVisualController::RequestReloadConfig() {
             if (!self || self->m_shuttingDown.load()) return;
             try {
                 binding->lastTaskbarHeightCheck = {};
+                binding->hasCachedBurstAccent = false;
                 if (binding->timer) {
                     const int tickMs = std::clamp(newCfg.updateIntervalMs, 100, 1000);
                     binding->currentTickIntervalMs = tickMs;
@@ -3395,7 +4291,16 @@ void ClockVisualController::ShutdownAndRestore() {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         snapshot.swap(m_bindings);
+        m_observedSeeds.clear();
+        m_qa.pendingTouchpadDelta = 0;
+        m_qa.touchpadDispatchPending = false;
+        m_qa.chargeBurstActive = false;
+        m_qa.chargeLockedUntilExit = false;
+        m_qa.chargeLockedDir = 0;
+        m_qa.originStopBlockedDir = 0;
+        m_qa.originStopUntil = {};
     }
+    SendClockHoverStateToLoader(false);
 
     for (const auto& binding : snapshot) {
         if (!binding || !binding->dispatcher) continue;
@@ -3403,21 +4308,22 @@ void ClockVisualController::ShutdownAndRestore() {
         if (binding->dispatcher.HasThreadAccess()) {
             RestoreBindingOnUiThread(*binding);
         } else {
-            HANDLE hDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            auto sync = std::make_shared<UiSyncState>();
+            if (!sync->hDone) {
+                continue;
+            }
             try {
+                auto selfStrong = shared_from_this();
                 binding->dispatcher.RunAsync(
                     coreui::CoreDispatcherPriority::High,
-                    [this, binding, hDone]() {
-                        RestoreBindingOnUiThread(*binding);
-                        if (hDone) SetEvent(hDone);
+                    [selfStrong, binding, sync]() {
+                        selfStrong->RestoreBindingOnUiThread(*binding);
+                        if (sync->hDone) {
+                            SetEvent(sync->hDone);
+                        }
                     });
-                if (hDone) {
-                    WaitForSingleObject(hDone, 3000);
-                }
+                WaitForSingleObject(sync->hDone, 3000);
             } catch (...) {
-            }
-            if (hDone) {
-                CloseHandle(hDone);
             }
         }
     }
