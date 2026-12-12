@@ -364,8 +364,8 @@ bool DownloadFileWithProgressSync(
         return false;
     }
 
-    // GitHub Releases の 302 リダイレクト先へ自動追従する
-    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    // GitHub Releases の 302 リダイレクト先へ自動追従する（HTTPS -> HTTP のダウングレードは拒否）
+    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     WinHttpSetOption(hRequest.handle, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
 
     if (!WinHttpSendRequest(
@@ -410,6 +410,12 @@ bool DownloadFileWithProgressSync(
         } catch (...) {
             totalBytes = 0;
         }
+    }
+
+    constexpr uint64_t kMaxDownloadBytes = 64ULL * 1024ULL * 1024ULL; // 64MB 上限
+    if (totalBytes > kMaxDownloadBytes) {
+        outError = L"ダウンロード対象のサイズが想定上限を超えています。";
+        return false;
     }
 
     // 途中失敗で壊れたファイルが残らないよう一時ファイル (.part) へ保存する
@@ -464,6 +470,11 @@ bool DownloadFileWithProgressSync(
             break;
         }
         receivedBytes += written;
+        if (receivedBytes > kMaxDownloadBytes) {
+            ok = false;
+            outError = L"ダウンロードサイズが上限を超えたため中止しました。";
+            break;
+        }
         if (onProgress) {
             const int pct = (totalBytes > 0)
                 ? static_cast<int>(std::min<uint64_t>(100, (receivedBytes * 100) / totalBytes))
@@ -476,6 +487,11 @@ bool DownloadFileWithProgressSync(
     }
 
     CloseHandle(hFile);
+
+    if (ok && receivedBytes == 0) {
+        ok = false;
+        outError = L"ダウンロードされたファイルが空でした。";
+    }
 
     if (!ok) {
         DeleteFileW(partPath.c_str());

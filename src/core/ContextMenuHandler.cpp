@@ -19,6 +19,11 @@ constexpr UINT kCmdExit = 1008;
 constexpr UINT kCmdExtractColorSlot1 = 1009;
 constexpr UINT kCmdExecuteShortcut = 1010;
 constexpr UINT kCmdSearchClockElement = 1011;
+constexpr UINT kCmdStartWindowPin = 1012;
+constexpr UINT kCmdUnpinAllWindows = 1013;
+
+// ピン留め個別解除サブメニュー（ID = kCmdUnpinWindowBase + index）
+constexpr UINT kCmdUnpinWindowBase = 1700;
 
 // タイマー開始サブメニュー（ID = kCmdStartTimerBase + 分数）
 constexpr UINT kCmdStartTimerBase = 1100;
@@ -117,7 +122,9 @@ HMENU BuildPopupMenu(bool showAdvanced, const ContextMenuCallbacks& callbacks) {
         callbacks.isTimerActive ||
         callbacks.showShortcut ||
         callbacks.showCaffeine ||
-        callbacks.showEyedropper;
+        callbacks.showEyedropper ||
+        callbacks.showWindowPin ||
+        !callbacks.pinnedWindows.empty();
 
     if (hasAnyActionItem) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -227,6 +234,44 @@ HMENU BuildPopupMenu(bool showAdvanced, const ContextMenuCallbacks& callbacks) {
         }
     }
 
+    if (callbacks.showWindowPin || !callbacks.pinnedWindows.empty()) {
+        if (callbacks.pinnedWindows.empty()) {
+            AppendMenuW(menu, MF_STRING, kCmdStartWindowPin, L"ピン留め(&P)");
+        } else if (!callbacks.allowMultipleWindowPin && callbacks.pinnedWindows.size() == 1) {
+            HMENU pinSub = CreatePopupMenu();
+            if (pinSub) {
+                const std::wstring lbl = callbacks.pinnedWindows[0].title + L" のピン留めを解除";
+                AppendMenuW(pinSub, MF_STRING, kCmdUnpinWindowBase, lbl.c_str());
+                AppendMenuW(pinSub, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(pinSub, MF_STRING, kCmdStartWindowPin, L"別のウィンドウをピン留め");
+                AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(pinSub), L"ピン留め（有効中）(&P)");
+            }
+        } else {
+            HMENU pinSub = CreatePopupMenu();
+            if (pinSub) {
+                const bool atMultiLimit = (callbacks.allowMultipleWindowPin && callbacks.pinnedWindows.size() >= 3);
+                if (atMultiLimit) {
+                    AppendMenuW(pinSub, MF_STRING | MF_GRAYED, 0, L"ピン留め上限（3 / 3 件）");
+                } else {
+                    AppendMenuW(pinSub, MF_STRING, kCmdStartWindowPin, L"ピン留めを開始");
+                }
+                AppendMenuW(pinSub, MF_SEPARATOR, 0, nullptr);
+                for (size_t i = 0; i < callbacks.pinnedWindows.size(); ++i) {
+                    const std::wstring lbl = callbacks.pinnedWindows[i].title + L" のピン留めを解除";
+                    AppendMenuW(pinSub, MF_STRING, kCmdUnpinWindowBase + static_cast<UINT>(i), lbl.c_str());
+                }
+                if (callbacks.pinnedWindows.size() >= 2) {
+                    AppendMenuW(pinSub, MF_SEPARATOR, 0, nullptr);
+                    AppendMenuW(pinSub, MF_STRING, kCmdUnpinAllWindows, L"ピン留めをすべて解除");
+                }
+                const std::wstring rootLbl = callbacks.allowMultipleWindowPin
+                    ? (L"ピン留め（" + std::to_wstring(callbacks.pinnedWindows.size()) + L" / 3 件）(&P)")
+                    : (L"ピン留め（" + std::to_wstring(callbacks.pinnedWindows.size()) + L" 件）(&P)");
+                AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(pinSub), rootLbl.c_str());
+            }
+        }
+    }
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     const UINT startupFlags = MF_STRING | (callbacks.isStartupEnabled ? MF_CHECKED : MF_UNCHECKED);
@@ -321,6 +366,12 @@ void ContextMenuHandler::Show(POINT screenPt, const ContextMenuCallbacks& callba
         }
         return;
     }
+    if (cmd >= kCmdUnpinWindowBase && cmd < kCmdUnpinWindowBase + callbacks.pinnedWindows.size()) {
+        if (callbacks.onUnpinWindow) {
+            callbacks.onUnpinWindow(callbacks.pinnedWindows[cmd - kCmdUnpinWindowBase].hwndValue);
+        }
+        return;
+    }
 
     switch (cmd) {
     case kCmdOpenSettings:
@@ -349,6 +400,12 @@ void ContextMenuHandler::Show(POINT screenPt, const ContextMenuCallbacks& callba
         break;
     case kCmdExtractColorSlot1:
         if (callbacks.onExtractColorToSlot1) callbacks.onExtractColorToSlot1();
+        break;
+    case kCmdStartWindowPin:
+        if (callbacks.onStartWindowPin) callbacks.onStartWindowPin();
+        break;
+    case kCmdUnpinAllWindows:
+        if (callbacks.onUnpinWindow) callbacks.onUnpinWindow(0);
         break;
     case kCmdToggleStartup:
         if (callbacks.onToggleStartup) {

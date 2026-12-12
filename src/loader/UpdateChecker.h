@@ -8,7 +8,7 @@
 
 namespace uclock::loader {
 
-constexpr wchar_t kAppVersion[] = L"1.2.1";
+constexpr wchar_t kAppVersion[] = L"1.3.0";
 constexpr wchar_t kRepoUrl[] = L"https://github.com/chiroru27/UClock";
 constexpr wchar_t kReleasesUrl[] = L"https://github.com/chiroru27/UClock/releases";
 

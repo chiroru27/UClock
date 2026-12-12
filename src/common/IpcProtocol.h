@@ -64,8 +64,11 @@ constexpr wchar_t kSearchElementResultEventName[] = L"Local\\UClock_SearchElemen
 // 高精度タッチパッドの 2 本指スクロール通知イベント（ローダー -> コアDLL）
 constexpr wchar_t kTouchpadWheelEventName[] = L"Local\\UClock_TouchpadWheel_Event_v1";
 
+// ウィンドウ最前面ピン留め結果通知イベント（ローダー -> コアDLL）
+constexpr wchar_t kWindowPinResultEventName[] = L"Local\\UClock_WindowPinResult_Event_v1";
+
 // コアDLL ⇔ ローダー間の軽量状態受け渡し用共有メモリ
-constexpr wchar_t kSharedActionStateMapName[] = L"Local\\UClock_SharedActionState_v10";
+constexpr wchar_t kSharedActionStateMapName[] = L"Local\\UClock_SharedActionState_v12";
 
 enum class LoaderCommandKind : int32_t {
     None = 0,
@@ -75,9 +78,12 @@ enum class LoaderCommandKind : int32_t {
     SetCaffeineState = 4,
     StartEyedropper = 5,
     StartElementSearch = 6,
+    StartWindowPin = 7,
+    UnpinWindow = 8,
 };
 
 constexpr int kLoaderCommandQueueCapacity = 16;
+constexpr int kMaxTrackedPinnedWindows = 8;
 
 struct SharedActionState {
     int32_t finishedMinutes;
@@ -130,6 +136,15 @@ struct SharedActionState {
     int32_t hoverClockBottom;
     int32_t eyedropperRunning;  // 1=スポイト稼働中（タッチパッド監視の干渉防止）
 
+    // ウィンドウ最前面ピン留め結果・稼働状態（ローダー -> コアDLL）
+    int32_t windowPinResultMode; // -1=静かに同期, 0=キャンセル, 1=ピン留めON, 2=ピン留めOFF, 3=権限不足, 4=上限到達
+    volatile LONG pinnedWindowCount; // 現在 UClock が最前面固定している生存ウィンドウ数
+    uint64_t pinnedHwnds[kMaxTrackedPinnedWindows];
+    wchar_t pinnedTitles[kMaxTrackedPinnedWindows][64];
+
+    // ウィンドウピン留め解除リクエスト（コアDLL -> ローダー: 0=すべて解除, 非0=指定 HWND を解除）
+    uint64_t unpinTargetHwnd;
+
     // コアDLL / 外部コマンド -> ローダー汎用コマンドリングバッファ
     volatile LONG loaderCmdWriteSeq;
     volatile LONG loaderCmdReadSeq;
@@ -163,6 +178,25 @@ inline bool SendLoaderCommand(LoaderCommandKind kind) {
     void* view = MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, sizeof(SharedActionState));
     if (view) {
         EnqueueCommandToView(reinterpret_cast<SharedActionState*>(view), kind);
+        UnmapViewOfFile(view);
+        enqueued = true;
+    }
+    CloseHandle(hMap);
+    return enqueued && SignalLoaderCommandEvent();
+}
+
+// 指定ウィンドウ（0 で全件）のピン留め解除をローダーへ要求
+inline bool SendUnpinWindowCommand(uint64_t hwndValue) {
+    HANDLE hMap = OpenFileMappingW(FILE_MAP_WRITE, FALSE, kSharedActionStateMapName);
+    if (!hMap) {
+        return false;
+    }
+    bool enqueued = false;
+    void* view = MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, sizeof(SharedActionState));
+    if (view) {
+        auto* st = reinterpret_cast<SharedActionState*>(view);
+        st->unpinTargetHwnd = hwndValue;
+        EnqueueCommandToView(st, LoaderCommandKind::UnpinWindow);
         UnmapViewOfFile(view);
         enqueued = true;
     }

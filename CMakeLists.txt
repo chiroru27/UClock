@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(UClock VERSION 1.2.1 LANGUAGES C CXX)
+project(UClock VERSION 1.3.0 LANGUAGES C CXX)
 
 # Windows / MSVC 環境向け設定
 if(NOT WIN32)
@@ -122,6 +122,8 @@ add_executable(UClock WIN32
     src/loader/ScreenPickHelper.cpp
     src/loader/UpdateChecker.h
     src/loader/UpdateChecker.cpp
+    src/loader/WindowPinTool.h
+    src/loader/WindowPinTool.cpp
     src/loader/TouchpadWatcher.h
     src/loader/TouchpadWatcher.cpp
     src/loader/ResourceIds.h

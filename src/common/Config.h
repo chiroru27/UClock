@@ -36,12 +36,13 @@ struct UClockConfig {
     bool relaxParentClip = true;
 
     // [QuickAction]
-    // DoubleClickAction: None / CopySnippet / StartTimer / ExecuteShortcut / ToggleCaffeine / StartEyedropper
-    std::wstring doubleClickAction = L"CopySnippet";
+    // DoubleClickAction: None / OpenSettings / CopySnippet / StartTimer / ExecuteShortcut / ToggleCaffeine / StartEyedropper / StartWindowPin
+    std::wstring doubleClickAction = L"OpenSettings";
+    bool doubleClickSuppressNotification = true; // ダブルクリック時の操作を優先（1回目のクリックをフックして220ms保留）
     int timerMinutes = 25;
-    // WheelUpAction / WheelDownAction: None / Timer / Snippet / Shortcut / Caffeine / Eyedropper
-    std::wstring wheelUpAction = L"Timer";
-    std::wstring wheelDownAction = L"Snippet";
+    // WheelUpAction / WheelDownAction: None / Timer / Snippet / Shortcut / Caffeine / Eyedropper / WindowPin
+    std::wstring wheelUpAction = L"None";
+    std::wstring wheelDownAction = L"None";
     int wheelStepMinutes = 1;
     bool enableTimerNotification = true;
     bool confirmTimerCancel = false;
@@ -57,14 +58,16 @@ struct UClockConfig {
     int caffeineMaxMinutes = 60; // 0=無制限(∞), 30, 60(既定1時間), 120, 180, 240, 300
     bool eyedropperAutoCopy = true; // スポイト取得時に自動でクリップボードへコピー
     bool eyedropperLoop = false;    // スポイトのパレット末尾から先頭へループする（既定: false = 末尾で停止）
+    bool windowPinAllowMultiple = false; // 複数ウィンドウの同時ピン留めを許可（OFF=1件まで / ON=最大3件）
     std::array<std::wstring, kColorPaletteSlots> colorPalette{}; // カラーパレット 5 色 (#RRGGBB または空)
 
     // コンテキストメニュー表示設定（チェック ON の機能のみ表示）
-    bool menuShowSnippet = true;
+    bool menuShowSnippet = false;
     bool menuShowTimer = true;
     bool menuShowShortcut = false;
     bool menuShowCaffeine = false;
     bool menuShowEyedropper = false;
+    bool menuShowWindowPin = false;
 
     // [Advanced]
     std::wstring targetElementName;

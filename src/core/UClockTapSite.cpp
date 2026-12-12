@@ -264,8 +264,11 @@ void UClockTapSite::IpcMonitorLoop() {
     HANDLE hEyedropperResult = CreateEventW(nullptr, FALSE, FALSE, ipc::kEyedropperResultEventName);
     HANDLE hSearchElement = CreateEventW(nullptr, FALSE, FALSE, ipc::kSearchElementAtPointEventName);
     HANDLE hTouchpadWheel = CreateEventW(nullptr, FALSE, FALSE, ipc::kTouchpadWheelEventName);
+    HANDLE hWindowPinResult = CreateEventW(nullptr, FALSE, FALSE, ipc::kWindowPinResultEventName);
 
-    if (!hShutdown || !hReload || !hCancelTimer || !hEyedropperSlotChanged || !hEyedropperResult || !hSearchElement || !hTouchpadWheel) {
+    if (!hShutdown || !hReload || !hCancelTimer || !hEyedropperSlotChanged || !hEyedropperResult ||
+        !hSearchElement || !hTouchpadWheel || !hWindowPinResult) {
+        if (hWindowPinResult) CloseHandle(hWindowPinResult);
         if (hTouchpadWheel) CloseHandle(hTouchpadWheel);
         if (hSearchElement) CloseHandle(hSearchElement);
         if (hEyedropperResult) CloseHandle(hEyedropperResult);
@@ -296,17 +299,18 @@ void UClockTapSite::IpcMonitorLoop() {
         return sharedView;
     };
 
-    HANDLE handles[7] = {
+    HANDLE handles[8] = {
         hShutdown,
         hReload,
         hCancelTimer,
         hEyedropperSlotChanged,
         hEyedropperResult,
         hSearchElement,
-        hTouchpadWheel
+        hTouchpadWheel,
+        hWindowPinResult
     };
     while (!m_stopMonitor.load()) {
-        const DWORD res = WaitForMultipleObjects(7, handles, FALSE, 500);
+        const DWORD res = WaitForMultipleObjects(8, handles, FALSE, 500);
         if (res == WAIT_OBJECT_0) {
             Logger::Info(L"終了イベントを受信しました。時計を標準状態へ復元します。");
             ShutdownAndRestore();
@@ -413,6 +417,36 @@ void UClockTapSite::IpcMonitorLoop() {
                     controller->NotifyTouchpadWheel(delta);
                 }
             }
+        } else if (res == WAIT_OBJECT_0 + 7) {
+            int resultMode = 0;
+            std::vector<PinnedWindowInfo> pinnedList;
+            if (auto* st = ensureSharedView()) {
+                resultMode = st->windowPinResultMode;
+                const int count = std::clamp(
+                    static_cast<int>(st->pinnedWindowCount),
+                    0,
+                    ipc::kMaxTrackedPinnedWindows);
+                pinnedList.reserve(static_cast<size_t>(count));
+                for (int i = 0; i < count; ++i) {
+                    if (st->pinnedHwnds[i] == 0) continue;
+                    PinnedWindowInfo info;
+                    info.hwndValue = st->pinnedHwnds[i];
+                    const size_t len = wcsnlen(st->pinnedTitles[i], std::size(st->pinnedTitles[i]));
+                    info.title.assign(st->pinnedTitles[i], len);
+                    if (info.title.empty()) {
+                        info.title = L"ウィンドウ";
+                    }
+                    pinnedList.push_back(std::move(info));
+                }
+            }
+            std::shared_ptr<ClockVisualController> controller;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                controller = m_controller;
+            }
+            if (controller) {
+                controller->NotifyWindowPinResult(resultMode, pinnedList);
+            }
         }
     }
 
@@ -425,6 +459,7 @@ void UClockTapSite::IpcMonitorLoop() {
         hSharedMap = nullptr;
     }
 
+    CloseHandle(hWindowPinResult);
     CloseHandle(hTouchpadWheel);
     CloseHandle(hSearchElement);
     CloseHandle(hEyedropperResult);

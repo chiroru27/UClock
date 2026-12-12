@@ -5,6 +5,7 @@
 #include "loader/UpdateChecker.h"
 #include "common/ClockFormatter.h"
 #include "common/Config.h"
+#include "common/IpcProtocol.h"
 #include "common/Logger.h"
 #include "common/StartupManager.h"
 
@@ -47,7 +48,7 @@ constexpr UINT kMsgSwitchTab = WM_APP + 23;
 constexpr UINT kMsgUpdateCheckDone = WM_APP + 24;
 constexpr UINT kMsgDownloadProgress = WM_APP + 25;
 constexpr UINT kMsgDownloadDone = WM_APP + 26;
-constexpr int kTabCount = 8;
+constexpr int kTabCount = 9;
 
 constexpr int kTabClockFormat = 0;
 constexpr int kTabGeneral = 1;
@@ -56,7 +57,8 @@ constexpr int kTabSnippet = 3;
 constexpr int kTabShortcut = 4;
 constexpr int kTabCaffeine = 5;
 constexpr int kTabEyedropper = 6;
-constexpr int kTabAbout = 7;
+constexpr int kTabWindowPin = 7;
+constexpr int kTabAbout = 8;
 
 // マイクロ秒精度で現在の経過ミリ秒を取得する（周波数は初回のみ取得して再利用）
 double NowMs() {
@@ -90,6 +92,7 @@ constexpr NavItem kNavItems[kTabCount] = {
     { L"\uE945", L"ショートカット" },
     { L"\uEC32", L"カフェイン" },
     { L"\uEF3C", L"スポイト" },
+    { L"\uE718", L"ピン留め" },
     { L"\uE946", L"UClock について" },
 };
 
@@ -110,7 +113,12 @@ constexpr int kIdClockMarginBottomEdit = 2913;
 constexpr int kIdClockRelaxClipCheck = 2914;
 constexpr int kIdClockStartupCheck = 2915;
 
-// タブ 7: UClock について
+// タブ 7: ピン留め
+constexpr int kIdMenuShowWindowPinCheck = 3560;
+constexpr int kIdWindowPinUnpinAllBtn = 3561;
+constexpr int kIdWindowPinAllowMultipleCheck = 3562;
+
+// タブ 8: UClock について
 constexpr int kIdAboutIconBox = 3580;
 constexpr int kIdAboutTitleLabel = 3581;
 constexpr int kIdAboutCheckUpdateBtn = 3582;
@@ -155,6 +163,7 @@ constexpr int kIdChargeThresholdEdit = 3008;
 constexpr int kIdChargeMeasureBtn = 3009;
 constexpr int kIdChargeNotchLabel = 3010;
 constexpr int kIdChargePreventRepeatCheck = 3011;
+constexpr int kIdDblClickSuppressNotifyCheck = 3012;
 
 // タブ 1: タイマー
 constexpr int kIdWheelStepCombo = 3101;
@@ -207,15 +216,18 @@ constexpr ActionOption kWheelActions[] = {
     { L"Shortcut", L"ショートカット" },
     { L"Caffeine", L"カフェイン" },
     { L"Eyedropper", L"スポイト" },
+    { L"WindowPin", L"ピン留め" },
 };
 
 constexpr ActionOption kDblClickActions[] = {
     { L"None", L"何もしない" },
+    { L"OpenSettings", L"時計書式の設定画面を開く" },
     { L"CopySnippet", L"定型テキスト（パターン1）をコピー" },
     { L"StartTimer", L"タイマーを開始" },
     { L"ExecuteShortcut", L"ショートカットを実行" },
     { L"ToggleCaffeine", L"カフェインを切替" },
     { L"StartEyedropper", L"スポイトを開始" },
+    { L"StartWindowPin", L"ピン留めを開始" },
 };
 
 constexpr ActionOption kAccentModes[] = {
@@ -1871,9 +1883,10 @@ void PopulateFromConfig(HWND hwnd, QuickActionState& state, const UClockConfig& 
         0);
 
     // タブ 1: 全般
-    SelectComboByActionId(GetDlgItem(hwnd, kIdWheelUpCombo), kWheelActions, std::size(kWheelActions), cfg.wheelUpAction, 1);
-    SelectComboByActionId(GetDlgItem(hwnd, kIdWheelDownCombo), kWheelActions, std::size(kWheelActions), cfg.wheelDownAction, 2);
+    SelectComboByActionId(GetDlgItem(hwnd, kIdWheelUpCombo), kWheelActions, std::size(kWheelActions), cfg.wheelUpAction, 0);
+    SelectComboByActionId(GetDlgItem(hwnd, kIdWheelDownCombo), kWheelActions, std::size(kWheelActions), cfg.wheelDownAction, 0);
     SelectComboByActionId(GetDlgItem(hwnd, kIdDblClickActionCombo), kDblClickActions, std::size(kDblClickActions), cfg.doubleClickAction, 1);
+    SendMessageW(GetDlgItem(hwnd, kIdDblClickSuppressNotifyCheck), BM_SETCHECK, cfg.doubleClickSuppressNotification ? BST_CHECKED : BST_UNCHECKED, 0);
     SetWindowTextW(GetDlgItem(hwnd, kIdChargeThresholdEdit), std::to_wstring(cfg.chargeThreshold).c_str());
     SendMessageW(GetDlgItem(hwnd, kIdChargePreventRepeatCheck), BM_SETCHECK, cfg.chargePreventRepeat ? BST_CHECKED : BST_UNCHECKED, 0);
     SelectComboByActionId(GetDlgItem(hwnd, kIdAccentModeCombo), kAccentModes, std::size(kAccentModes), cfg.accentColorMode, 0);
@@ -1930,6 +1943,10 @@ void PopulateFromConfig(HWND hwnd, QuickActionState& state, const UClockConfig& 
     SendMessageW(GetDlgItem(hwnd, kIdEyedropperLoopCheck), BM_SETCHECK, cfg.eyedropperLoop ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(hwnd, kIdMenuShowEyedropperCheck), BM_SETCHECK, cfg.menuShowEyedropper ? BST_CHECKED : BST_UNCHECKED, 0);
 
+    // タブ 7: ピン留め
+    SendMessageW(GetDlgItem(hwnd, kIdWindowPinAllowMultipleCheck), BM_SETCHECK, cfg.windowPinAllowMultiple ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(GetDlgItem(hwnd, kIdMenuShowWindowPinCheck), BM_SETCHECK, cfg.menuShowWindowPin ? BST_CHECKED : BST_UNCHECKED, 0);
+
     state.suppressChangeEvents = false;
     UpdateAccentUi(hwnd, state);
     UpdatePaletteUi(hwnd, state);
@@ -1947,9 +1964,10 @@ void ResetActiveTabToDefaults(HWND hwnd, QuickActionState& state) {
         PopulateClockTabFromConfig(hwnd, state, defCfg);
         break;
     case kTabGeneral:
-        SelectComboByActionId(GetDlgItem(hwnd, kIdWheelUpCombo), kWheelActions, std::size(kWheelActions), defCfg.wheelUpAction, 1);
-        SelectComboByActionId(GetDlgItem(hwnd, kIdWheelDownCombo), kWheelActions, std::size(kWheelActions), defCfg.wheelDownAction, 2);
+        SelectComboByActionId(GetDlgItem(hwnd, kIdWheelUpCombo), kWheelActions, std::size(kWheelActions), defCfg.wheelUpAction, 0);
+        SelectComboByActionId(GetDlgItem(hwnd, kIdWheelDownCombo), kWheelActions, std::size(kWheelActions), defCfg.wheelDownAction, 0);
         SelectComboByActionId(GetDlgItem(hwnd, kIdDblClickActionCombo), kDblClickActions, std::size(kDblClickActions), defCfg.doubleClickAction, 1);
+        SendMessageW(GetDlgItem(hwnd, kIdDblClickSuppressNotifyCheck), BM_SETCHECK, defCfg.doubleClickSuppressNotification ? BST_CHECKED : BST_UNCHECKED, 0);
         SetWindowTextW(GetDlgItem(hwnd, kIdChargeThresholdEdit), std::to_wstring(defCfg.chargeThreshold).c_str());
         SendMessageW(GetDlgItem(hwnd, kIdChargePreventRepeatCheck), BM_SETCHECK, defCfg.chargePreventRepeat ? BST_CHECKED : BST_UNCHECKED, 0);
         SelectComboByActionId(GetDlgItem(hwnd, kIdAccentModeCombo), kAccentModes, std::size(kAccentModes), defCfg.accentColorMode, 0);
@@ -2005,6 +2023,10 @@ void ResetActiveTabToDefaults(HWND hwnd, QuickActionState& state) {
         SendMessageW(GetDlgItem(hwnd, kIdEyedropperAutoCopyCheck), BM_SETCHECK, defCfg.eyedropperAutoCopy ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(GetDlgItem(hwnd, kIdEyedropperLoopCheck), BM_SETCHECK, defCfg.eyedropperLoop ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(GetDlgItem(hwnd, kIdMenuShowEyedropperCheck), BM_SETCHECK, defCfg.menuShowEyedropper ? BST_CHECKED : BST_UNCHECKED, 0);
+        break;
+    case kTabWindowPin:
+        SendMessageW(GetDlgItem(hwnd, kIdWindowPinAllowMultipleCheck), BM_SETCHECK, defCfg.windowPinAllowMultiple ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(GetDlgItem(hwnd, kIdMenuShowWindowPinCheck), BM_SETCHECK, defCfg.menuShowWindowPin ? BST_CHECKED : BST_UNCHECKED, 0);
         break;
     default:
         break;
@@ -2128,6 +2150,8 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
     if (actSel >= 0 && actSel < static_cast<LRESULT>(std::size(kDblClickActions))) {
         cfg.doubleClickAction = kDblClickActions[actSel].id;
     }
+    cfg.doubleClickSuppressNotification =
+        (SendMessageW(GetDlgItem(hwnd, kIdDblClickSuppressNotifyCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
 
     const LRESULT accentSel = SendMessageW(GetDlgItem(hwnd, kIdAccentModeCombo), CB_GETCURSEL, 0, 0);
     if (accentSel >= 0 && accentSel < static_cast<LRESULT>(std::size(kAccentModes))) {
@@ -2174,6 +2198,10 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
     cfg.eyedropperAutoCopy = (SendMessageW(GetDlgItem(hwnd, kIdEyedropperAutoCopyCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.eyedropperLoop = (SendMessageW(GetDlgItem(hwnd, kIdEyedropperLoopCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.menuShowEyedropper = (SendMessageW(GetDlgItem(hwnd, kIdMenuShowEyedropperCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+    // タブ 7: ピン留め
+    cfg.windowPinAllowMultiple = (SendMessageW(GetDlgItem(hwnd, kIdWindowPinAllowMultipleCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
+    cfg.menuShowWindowPin = (SendMessageW(GetDlgItem(hwnd, kIdMenuShowWindowPinCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
 
     if (!ConfigManager::Save(state.iniPath, cfg)) {
         MessageBoxW(
@@ -2423,7 +2451,7 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
 
         AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"操作の割り当て（タスクバー時計上での操作）",
-            BS_GROUPBOX, 0, gx, y, gw, S(128), 0, state.uiFont));
+            BS_GROUPBOX, 0, gx, y, gw, S(186), 0, state.uiFont));
 
         int iy = y + S(24);
         AddToTab(kTabGeneral, CreateChild(hwnd, state.hInstance, L"STATIC", L"上スクロール:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
@@ -2454,11 +2482,24 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
             SendMessageW(dblCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(act.label));
         }
 
-        y += S(136);
-
-        // チャージ共通設定グループ（ショートカット・カフェイン共通）
+        iy += S(32);
         AddToTab(kTabGeneral, CreateChild(
-            hwnd, state.hInstance, L"BUTTON", L"チャージ操作（ショートカット・カフェイン共通）",
+            hwnd, state.hInstance, L"BUTTON",
+            L"ダブルクリック時の操作を優先させる",
+            BS_AUTOCHECKBOX | WS_TABSTOP, 0,
+            ix, iy, gw - S(28), S(22), kIdDblClickSuppressNotifyCheck, state.uiFont));
+
+        iy += S(24);
+        AddToTab(kTabGeneral, CreateChild(
+            hwnd, state.hInstance, L"STATIC",
+            L"※ 1回目のクリックをフックし、通知センターが開くのを緩和する。（通知センターを開くのが約0.2秒遅くなります）",
+            SS_LEFT, 0, ix + S(18), iy, gw - S(44), S(32), 0, state.helpFont));
+
+        y += S(194);
+
+        // チャージ共通設定グループ（ショートカット・カフェイン・ピン留め共通）
+        AddToTab(kTabGeneral, CreateChild(
+            hwnd, state.hInstance, L"BUTTON", L"チャージ操作（ショートカット・カフェイン・ピン留め共通）",
             BS_GROUPBOX, 0, gx, y, gw, S(106), 0, state.uiFont));
 
         iy = y + S(24);
@@ -2845,7 +2886,50 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
     }
 
     // ==========================================================================
-    // タブ 7: UClock について（バージョン情報・アップデート確認・設定ファイル）
+    // タブ 7: ピン留め（ウィンドウ最前面固定）
+    // ==========================================================================
+    {
+        int y = pageY;
+        const int gx = pageX;
+        const int gw = pageW;
+        const int ix = gx + S(14);
+
+        AddToTab(kTabWindowPin, CreateChild(
+            hwnd, state.hInstance, L"BUTTON", L"ウィンドウのピン留め",
+            BS_GROUPBOX, 0, gx, y, gw, S(144), 0, state.uiFont));
+
+        int iy = y + S(28);
+        AddToTab(kTabWindowPin, CreateChild(
+            hwnd, state.hInstance, L"BUTTON",
+            L"複数のピン留めを許可（最大 3 件）",
+            BS_AUTOCHECKBOX | WS_TABSTOP, 0,
+            ix, iy, gw - S(28), S(22), kIdWindowPinAllowMultipleCheck, state.uiFont));
+
+        iy += S(28);
+        AddToTab(kTabWindowPin, CreateChild(
+            hwnd, state.hInstance, L"BUTTON",
+            L"コンテキストメニューに追加",
+            BS_AUTOCHECKBOX | WS_TABSTOP, 0,
+            ix, iy, gw - S(28), S(22), kIdMenuShowWindowPinCheck, state.uiFont));
+
+        iy += S(34);
+        AddToTab(kTabWindowPin, CreateChild(
+            hwnd, state.hInstance, L"BUTTON", L"ピン留めをすべて解除",
+            BS_PUSHBUTTON | WS_TABSTOP, 0,
+            ix, iy, S(172), S(28), kIdWindowPinUnpinAllBtn, state.uiFont));
+
+        y += S(156);
+        AddToTab(kTabWindowPin, CreateChild(
+            hwnd, state.hInstance, L"STATIC",
+            L"※ 任意のウィンドウをクリックすると最前面表示の ON / OFF を切り替えられます（右クリック / Esc で中止）。\r\n"
+            L"※ 通常（1 件）時は別ウィンドウを選ぶと自動切替、複数許可時は 3 件上限で新規ピン留め不可になります。\r\n"
+            L"※ ピン留め中のウィンドウがある間は時計の左側に赤いドットを表示し、ホバーで状態を確認できます。\r\n"
+            L"※ ピン留めしたウィンドウを閉じると、赤いドットは自動的に消えます。",
+            SS_LEFT, 0, pageX + S(4), y, pageW - S(8), S(96), 0, state.helpFont));
+    }
+
+    // ==========================================================================
+    // タブ 8: UClock について（バージョン情報・アップデート確認・設定ファイル）
     // ==========================================================================
     {
         int y = pageY;
@@ -2967,8 +3051,9 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         BS_DEFPUSHBUTTON | WS_TABSTOP, 0,
         rightEnd - btnW * 3 - btnGap * 2, btnY, btnW, btnH, IDOK, state.uiFont);
 
+    const std::wstring footerVer = std::wstring(L"UClock v") + kAppVersion + L"  \u00A9 2026 chiroru";
     CreateChild(
-        hwnd, state.hInstance, L"STATIC", L"UClock v1.2.1  \u00A9 2026 chiroru",
+        hwnd, state.hInstance, L"STATIC", footerVer.c_str(),
         SS_RIGHT | SS_NOPREFIX, 0,
         margin, btnY + btnH + S(8), rightEnd - margin, S(18), kIdCopyrightText, state.helpFont);
 
@@ -3274,10 +3359,12 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_ENTERSIZEMOVE:
         if (state && state->IsAnimating()) {
             // ドラッグやリサイズ開始時はモーダルループへ入るため進行中のアニメを綺麗に完了させる
-            if (state->nav.animating) {
+            if (state->nav.animating || state->nav.easterAnimating) {
                 state->nav.curTop = state->nav.targetTop;
                 state->nav.curBottom = state->nav.targetBottom;
                 state->nav.animating = false;
+                state->nav.easterProgress = state->nav.easterTargetProgress;
+                state->nav.easterAnimating = false;
                 if (HWND navHwnd = GetDlgItem(hwnd, kIdNavList)) {
                     InvalidateRect(navHwnd, nullptr, FALSE);
                 }
@@ -3738,6 +3825,11 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             UpdatePaletteUi(hwnd, *state);
             return 0;
         }
+        // ピン留めをすべて解除
+        if (id == kIdWindowPinUnpinAllBtn && code == BN_CLICKED) {
+            uclock::ipc::SendUnpinWindowCommand(0);
+            return 0;
+        }
 
         // スロット行の「＋」挿入ボタン
         if (id >= kIdSlotAddBase && id < kIdSlotAddBase + kMaxSnippetSlots && code == BN_CLICKED) {
@@ -3833,6 +3925,7 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         KillTimer(hwnd, kPaletteCopyFeedbackTimerId);
         if (state) {
             state->nav.animating = false;
+            state->nav.easterAnimating = false;
             state->paneFading = false;
             state->StopUpdateWorker();
         }

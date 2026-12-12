@@ -61,15 +61,18 @@ void ClockVisualController::ShowContextMenuOnUiThread(
         return;
     }
 
-    // ダイヤル選択中やヒント表示中に右クリックされた場合はヒントを閉じて通常表示へ戻す
+    // ダイヤル選択中やヒント表示中・シングルクリック保留中に右クリックされた場合は解除して通常表示へ戻す
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        m_qa.pendingSingleClick = false;
+        m_qa.pendingSingleClickTick = 0;
         if (m_qa.dialMode != DialMode::Origin) {
             m_qa.dialMode = DialMode::Origin;
             m_qa.dialMinutes = 0;
             m_qa.lastInspectClickTick = 0;
         }
     }
+    StopDeferredSingleClickTimerOnUiThread();
     SyncHintTooltip(L"");
 
     const std::wstring loaderExePath = ConfigManager::GetModuleDirectory(m_dllModule) + L"\\UClock.exe";
@@ -80,11 +83,13 @@ void ClockVisualController::ShowContextMenuOnUiThread(
     int defaultPomMinutes = 25;
     std::wstring stopLabel;
     std::wstring caffeineDisableLabel = L"カフェインを解除";
+    std::vector<PinnedWindowInfo> pinnedWindowsSnap;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         cfgSnap = m_config;
         defaultPomMinutes = m_config.timerMinutes;
         caffeineActive = m_qa.caffeineEnabled;
+        pinnedWindowsSnap = m_qa.pinnedWindows;
         const auto nowTp = std::chrono::steady_clock::now();
         if (caffeineActive && m_qa.caffeineHasDeadline) {
             const int remainSec = static_cast<int>(
@@ -111,6 +116,12 @@ void ClockVisualController::ShowContextMenuOnUiThread(
     cbs.showShortcut = cfgSnap.menuShowShortcut;
     cbs.showCaffeine = cfgSnap.menuShowCaffeine;
     cbs.showEyedropper = cfgSnap.menuShowEyedropper;
+    cbs.showWindowPin = cfgSnap.menuShowWindowPin;
+    cbs.allowMultipleWindowPin = cfgSnap.windowPinAllowMultiple;
+    cbs.pinnedWindows.reserve(pinnedWindowsSnap.size());
+    for (const auto& pw : pinnedWindowsSnap) {
+        cbs.pinnedWindows.push_back(ContextMenuPinnedWindowEntry{ pw.hwndValue, pw.title });
+    }
     cbs.defaultTimerMinutes = defaultPomMinutes;
     cbs.timerStopLabel = std::move(stopLabel);
     cbs.shortcutLabel = L"ショートカット (" + cfgSnap.shortcutKeys + L")";
@@ -174,6 +185,16 @@ void ClockVisualController::ShowContextMenuOnUiThread(
     cbs.onCopyPaletteColor = [weakSelf = weak_from_this()](int slotIdx) {
         if (auto self = weakSelf.lock()) {
             self->CopyPaletteColor(slotIdx);
+        }
+    };
+    cbs.onStartWindowPin = [weakSelf = weak_from_this()]() {
+        if (auto self = weakSelf.lock()) {
+            self->RequestStartWindowPin();
+        }
+    };
+    cbs.onUnpinWindow = [weakSelf = weak_from_this()](uint64_t hwndVal) {
+        if (auto self = weakSelf.lock()) {
+            self->RequestUnpinWindow(hwndVal);
         }
     };
     cbs.onOpenSettings = [iniPath = m_iniPath]() {
@@ -327,7 +348,9 @@ void ClockVisualController::ShowContextMenuOnUiThread(
             cbs.isTimerActive ||
             cbs.showShortcut ||
             cbs.showCaffeine ||
-            cbs.showEyedropper;
+            cbs.showEyedropper ||
+            cbs.showWindowPin ||
+            !cbs.pinnedWindows.empty();
 
         if (hasAnyActionItem) {
             items.Append(controls::MenuFlyoutSeparator());
@@ -481,6 +504,91 @@ void ClockVisualController::ShowContextMenuOnUiThread(
                 eyeSub.Items().Append(palItem);
             }
             items.Append(eyeSub);
+        }
+
+        // 6.7 ピン留め（0件なら単体クリックで即起動、1件以上なら単一/複数設定に合わせてサブメニュー化）
+        if (cbs.showWindowPin || !cbs.pinnedWindows.empty()) {
+            if (cbs.pinnedWindows.empty()) {
+                controls::MenuFlyoutItem pinItem;
+                pinItem.Text(L"ピン留め");
+                pinItem.Icon(MakeFluentMenuIcon(L"\uE718")); // Pin
+                pinItem.Click([cb = cbs.onStartWindowPin](const auto&, const auto&) {
+                    if (cb) cb();
+                });
+                items.Append(pinItem);
+            } else if (!cbs.allowMultipleWindowPin && cbs.pinnedWindows.size() == 1) {
+                // 単一ピン留めモードで 1 件固定中：解除を先頭、差し替えを下に配置
+                const auto& pw = cbs.pinnedWindows.front();
+                controls::MenuFlyoutSubItem pinSub;
+                pinSub.Text(L"ピン留め（有効中）");
+                pinSub.Icon(MakeFluentMenuIcon(L"\uE718")); // Pin
+
+                controls::MenuFlyoutItem unpinItem;
+                unpinItem.Text(pw.title + L" のピン留めを解除");
+                unpinItem.Icon(MakeFluentMenuIcon(L"\uE77A")); // Unpin
+                const uint64_t targetHwnd = pw.hwndValue;
+                unpinItem.Click([cb = cbs.onUnpinWindow, targetHwnd](const auto&, const auto&) {
+                    if (cb) cb(targetHwnd);
+                });
+                pinSub.Items().Append(unpinItem);
+                pinSub.Items().Append(controls::MenuFlyoutSeparator());
+
+                controls::MenuFlyoutItem changeItem;
+                changeItem.Text(L"別のウィンドウをピン留め");
+                changeItem.Icon(MakeFluentMenuIcon(L"\uE718")); // Pin
+                changeItem.Click([cb = cbs.onStartWindowPin](const auto&, const auto&) {
+                    if (cb) cb();
+                });
+                pinSub.Items().Append(changeItem);
+
+                items.Append(pinSub);
+            } else {
+                // 複数ピン留めモード（最大 3 件）または 2 件以上固定中
+                controls::MenuFlyoutSubItem pinSub;
+                const std::wstring subTitle = cbs.allowMultipleWindowPin
+                    ? (L"ピン留め（" + std::to_wstring(cbs.pinnedWindows.size()) + L" / 3 件）")
+                    : (L"ピン留め（" + std::to_wstring(cbs.pinnedWindows.size()) + L" 件）");
+                pinSub.Text(subTitle);
+                pinSub.Icon(MakeFluentMenuIcon(L"\uE718")); // Pin
+
+                const bool atMultiLimit = (cbs.allowMultipleWindowPin && cbs.pinnedWindows.size() >= 3);
+                controls::MenuFlyoutItem startItem;
+                startItem.Text(atMultiLimit ? L"ピン留め上限（3 / 3 件）" : L"ピン留めを開始");
+                startItem.Icon(MakeFluentMenuIcon(L"\uE718"));
+                if (atMultiLimit) {
+                    startItem.IsEnabled(false);
+                } else {
+                    startItem.Click([cb = cbs.onStartWindowPin](const auto&, const auto&) {
+                        if (cb) cb();
+                    });
+                }
+                pinSub.Items().Append(startItem);
+                pinSub.Items().Append(controls::MenuFlyoutSeparator());
+
+                for (const auto& pw : cbs.pinnedWindows) {
+                    controls::MenuFlyoutItem unpinItem;
+                    unpinItem.Text(pw.title + L" のピン留めを解除");
+                    unpinItem.Icon(MakeFluentMenuIcon(L"\uE77A")); // Unpin
+                    const uint64_t targetHwnd = pw.hwndValue;
+                    unpinItem.Click([cb = cbs.onUnpinWindow, targetHwnd](const auto&, const auto&) {
+                        if (cb) cb(targetHwnd);
+                    });
+                    pinSub.Items().Append(unpinItem);
+                }
+
+                if (cbs.pinnedWindows.size() >= 2) {
+                    pinSub.Items().Append(controls::MenuFlyoutSeparator());
+                    controls::MenuFlyoutItem unpinAllItem;
+                    unpinAllItem.Text(L"ピン留めをすべて解除");
+                    unpinAllItem.Icon(MakeFluentMenuIcon(L"\uE77A")); // Unpin
+                    unpinAllItem.Click([cb = cbs.onUnpinWindow](const auto&, const auto&) {
+                        if (cb) cb(0);
+                    });
+                    pinSub.Items().Append(unpinAllItem);
+                }
+
+                items.Append(pinSub);
+            }
         }
 
         items.Append(controls::MenuFlyoutSeparator());

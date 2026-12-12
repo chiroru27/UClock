@@ -9,6 +9,7 @@
 #include "loader/SettingsWindow.h"
 #include "loader/ShortcutExecutor.h"
 #include "loader/TouchpadWatcher.h"
+#include "loader/WindowPinTool.h"
 #include "loader/XamlInjector.h"
 
 #include <windows.h>
@@ -333,6 +334,7 @@ int WINAPI wWinMain(
     HANDLE hSearchAtPointEvent = CreateEventW(nullptr, FALSE, FALSE, uclock::ipc::kSearchElementAtPointEventName);
     HANDLE hSearchResultEvent = CreateEventW(nullptr, FALSE, FALSE, uclock::ipc::kSearchElementResultEventName);
     HANDLE hTouchpadWheelEvent = CreateEventW(nullptr, FALSE, FALSE, uclock::ipc::kTouchpadWheelEventName);
+    HANDLE hWindowPinResultEvent = CreateEventW(nullptr, FALSE, FALSE, uclock::ipc::kWindowPinResultEventName);
     HANDLE hShutdownRestartEvent = CreateEventW(nullptr, TRUE, FALSE, uclock::ipc::kShutdownRestartExplorerEventName);
     HANDLE hSharedStateMap = CreateFileMappingW(
         INVALID_HANDLE_VALUE,
@@ -347,10 +349,11 @@ int WINAPI wWinMain(
         !hUpdateHintEvent || !hLoaderCommandEvent ||
         !hEyedropperSlotChangedEvent || !hEyedropperResultEvent ||
         !hSearchAtPointEvent || !hSearchResultEvent ||
-        !hTouchpadWheelEvent || !hShutdownRestartEvent) {
+        !hTouchpadWheelEvent || !hWindowPinResultEvent || !hShutdownRestartEvent) {
         uclock::Logger::Error(L"IPC イベントの作成に失敗しました。");
         if (hSharedStateMap) CloseHandle(hSharedStateMap);
         if (hShutdownRestartEvent) CloseHandle(hShutdownRestartEvent);
+        if (hWindowPinResultEvent) CloseHandle(hWindowPinResultEvent);
         if (hTouchpadWheelEvent) CloseHandle(hTouchpadWheelEvent);
         if (hSearchResultEvent) CloseHandle(hSearchResultEvent);
         if (hSearchAtPointEvent) CloseHandle(hSearchAtPointEvent);
@@ -383,6 +386,13 @@ int WINAPI wWinMain(
         sharedStateView->hoverClockRight = 0;
         sharedStateView->hoverClockBottom = 0;
         sharedStateView->eyedropperRunning = 0;
+        sharedStateView->windowPinResultMode = 0;
+        sharedStateView->pinnedWindowCount = 0;
+        sharedStateView->unpinTargetHwnd = 0;
+        for (int i = 0; i < uclock::ipc::kMaxTrackedPinnedWindows; ++i) {
+            sharedStateView->pinnedHwnds[i] = 0;
+            sharedStateView->pinnedTitles[i][0] = L'\0';
+        }
         sharedStateView->loaderCmdWriteSeq = 0;
         sharedStateView->loaderCmdReadSeq = 0;
         for (int i = 0; i < uclock::ipc::kLoaderCommandQueueCapacity; ++i) {
@@ -482,7 +492,44 @@ int WINAPI wWinMain(
             }
             continue;
         }
+        auto syncPinnedWindowsToCore = [sharedStateView, hSharedStateMap, hWindowPinResultEvent](int32_t resultMode) {
+            const auto entries = uclock::loader::WindowPinTool::GetTrackedPinnedWindows();
+            const int count = std::min(
+                static_cast<int>(entries.size()),
+                uclock::ipc::kMaxTrackedPinnedWindows);
+            auto writeEntries = [&](uclock::ipc::SharedActionState* st) {
+                st->windowPinResultMode = resultMode;
+                for (int i = 0; i < uclock::ipc::kMaxTrackedPinnedWindows; ++i) {
+                    if (i < count) {
+                        st->pinnedHwnds[i] = entries[static_cast<size_t>(i)].hwndValue;
+                        wcsncpy_s(st->pinnedTitles[i], entries[static_cast<size_t>(i)].title.c_str(), _TRUNCATE);
+                    } else {
+                        st->pinnedHwnds[i] = 0;
+                        st->pinnedTitles[i][0] = L'\0';
+                    }
+                }
+                InterlockedExchange(
+                    reinterpret_cast<volatile LONG*>(&st->pinnedWindowCount),
+                    static_cast<LONG>(count));
+            };
+            if (sharedStateView) {
+                writeEntries(sharedStateView);
+            } else if (hSharedStateMap) {
+                void* view = MapViewOfFile(hSharedStateMap, FILE_MAP_WRITE, 0, 0, sizeof(uclock::ipc::SharedActionState));
+                if (view) {
+                    writeEntries(reinterpret_cast<uclock::ipc::SharedActionState*>(view));
+                    UnmapViewOfFile(view);
+                }
+            }
+            if (hWindowPinResultEvent) {
+                SetEvent(hWindowPinResultEvent);
+            }
+        };
+
         firstAttempt = false;
+        if (uclock::loader::WindowPinTool::PruneAndCountPinnedWindows() > 0) {
+            syncPinnedWindowsToCore(-1);
+        }
         if (pendingSearchOnLaunch) {
             pendingSearchOnLaunch = false;
             if (sharedStateView) {
@@ -510,14 +557,26 @@ int WINAPI wWinMain(
                 hExplorer
             };
             const DWORD handleCount = hExplorer ? 7 : 6;
-            const DWORD waitResult = WaitForMultipleObjects(handleCount, waitHandles, FALSE, INFINITE);
+            const LONG curPinned = sharedStateView
+                ? InterlockedCompareExchange(
+                    reinterpret_cast<volatile LONG*>(&sharedStateView->pinnedWindowCount), 0, 0)
+                : 0;
+            const DWORD waitTimeout = (curPinned > 0) ? 1000 : INFINITE;
+            const DWORD waitResult = WaitForMultipleObjects(handleCount, waitHandles, FALSE, waitTimeout);
 
-            if (waitResult == WAIT_OBJECT_0) {
+            if (waitResult == WAIT_TIMEOUT) {
+                // ピン留め中のウィンドウが閉じられたり外部解除されたら赤ドットと一覧を自動同期する
+                const int latestCount = uclock::loader::WindowPinTool::PruneAndCountPinnedWindows();
+                if (latestCount != static_cast<int>(curPinned)) {
+                    syncPinnedWindowsToCore(-1);
+                }
+            } else if (waitResult == WAIT_OBJECT_0) {
                 // 通常終了イベントを受信（右クリック「終了」または --unload）
                 uclock::Logger::Info(L"終了シグナルを受信しました。コアDLLのクリーンアップ完了を待機します。");
                 SetThreadExecutionState(ES_CONTINUOUS);
                 uclock::loader::ElementSearchTool::CancelIfActive();
                 uclock::loader::EyedropperTool::CancelIfActive();
+                uclock::loader::WindowPinTool::CancelIfActive();
                 uclock::loader::HintTooltipWindow::Hide();
                 uclock::loader::SettingsWindow::CloseIfOpen();
                 uclock::loader::QuickActionWindow::CloseIfOpen();
@@ -529,6 +588,7 @@ int WINAPI wWinMain(
                 SetThreadExecutionState(ES_CONTINUOUS);
                 uclock::loader::ElementSearchTool::CancelIfActive();
                 uclock::loader::EyedropperTool::CancelIfActive();
+                uclock::loader::WindowPinTool::CancelIfActive();
                 uclock::loader::HintTooltipWindow::Hide();
                 uclock::loader::SettingsWindow::CloseIfOpen();
                 uclock::loader::QuickActionWindow::CloseIfOpen();
@@ -625,6 +685,7 @@ int WINAPI wWinMain(
                             : true;
                         if (!sharedStateView || markedByThis) {
                             uclock::loader::HintTooltipWindow::Hide();
+                            uclock::loader::WindowPinTool::CancelIfActive();
                             const bool started = uclock::loader::EyedropperTool::StartAsync(
                                 hInstance,
                                 eyeParams,
@@ -691,6 +752,7 @@ int WINAPI wWinMain(
                     case uclock::ipc::LoaderCommandKind::StartElementSearch: {
                         uclock::loader::HintTooltipWindow::Hide();
                         uclock::loader::EyedropperTool::CancelIfActive();
+                        uclock::loader::WindowPinTool::CancelIfActive();
                         uclock::loader::ElementSearchTool::StartAsync(
                             hInstance,
                             [iniPath, hSharedStateMap, hSearchAtPointEvent, hSearchResultEvent, hReloadEvent](bool picked, POINT pt) {
@@ -811,6 +873,30 @@ int WINAPI wWinMain(
                             });
                         break;
                     }
+                    case uclock::ipc::LoaderCommandKind::StartWindowPin: {
+                        uclock::loader::HintTooltipWindow::Hide();
+                        uclock::loader::EyedropperTool::CancelIfActive();
+                        uclock::loader::ElementSearchTool::CancelIfActive();
+                        const uclock::UClockConfig latestCfg = uclock::ConfigManager::Load(iniPath);
+                        const int maxPins = latestCfg.windowPinAllowMultiple ? 3 : 1;
+                        uclock::loader::WindowPinTool::StartAsync(
+                            hInstance,
+                            maxPins,
+                            [syncPinnedWindowsToCore](
+                                uclock::loader::WindowPinOutcome outcome,
+                                int /*activePinnedCount*/) {
+                                syncPinnedWindowsToCore(static_cast<int32_t>(outcome));
+                            });
+                        break;
+                    }
+                    case uclock::ipc::LoaderCommandKind::UnpinWindow: {
+                        const auto st = readSharedState();
+                        int remaining = 0;
+                        const auto outcome = uclock::loader::WindowPinTool::UnpinWindowByHandle(
+                            st.unpinTargetHwnd, remaining);
+                        syncPinnedWindowsToCore(static_cast<int32_t>(outcome));
+                        break;
+                    }
                     default:
                         break;
                     }
@@ -835,6 +921,7 @@ int WINAPI wWinMain(
                 SetThreadExecutionState(ES_CONTINUOUS);
                 uclock::loader::ElementSearchTool::CancelIfActive();
                 uclock::loader::EyedropperTool::CancelIfActive();
+                uclock::loader::WindowPinTool::CancelIfActive();
                 uclock::loader::HintTooltipWindow::Hide();
 
                 if (rapidRepeatedExit) {
@@ -872,6 +959,7 @@ int WINAPI wWinMain(
     uclock::loader::TouchpadWatcher::Stop();
     uclock::loader::ElementSearchTool::CancelIfActive();
     uclock::loader::EyedropperTool::CancelIfActive();
+    uclock::loader::WindowPinTool::CancelIfActive();
     uclock::loader::HintTooltipWindow::Shutdown();
     uclock::loader::SettingsWindow::CloseIfOpen();
     uclock::loader::QuickActionWindow::CloseIfOpen();
@@ -889,6 +977,7 @@ int WINAPI wWinMain(
     }
     if (hSharedStateMap) CloseHandle(hSharedStateMap);
     CloseHandle(hShutdownRestartEvent);
+    CloseHandle(hWindowPinResultEvent);
     CloseHandle(hTouchpadWheelEvent);
     CloseHandle(hSearchResultEvent);
     CloseHandle(hSearchAtPointEvent);

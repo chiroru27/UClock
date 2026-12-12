@@ -151,17 +151,20 @@ std::wstring NormalizeWheelAction(const std::wstring& value, const wchar_t* fall
     if (_wcsicmp(value.c_str(), L"Shortcut") == 0) return L"Shortcut";
     if (_wcsicmp(value.c_str(), L"Caffeine") == 0) return L"Caffeine";
     if (_wcsicmp(value.c_str(), L"Eyedropper") == 0) return L"Eyedropper";
+    if (_wcsicmp(value.c_str(), L"WindowPin") == 0) return L"WindowPin";
     return fallback;
 }
 
 std::wstring NormalizeDoubleClickAction(const std::wstring& value) {
     if (_wcsicmp(value.c_str(), L"None") == 0) return L"None";
+    if (_wcsicmp(value.c_str(), L"OpenSettings") == 0) return L"OpenSettings";
     if (_wcsicmp(value.c_str(), L"CopySnippet") == 0) return L"CopySnippet";
     if (_wcsicmp(value.c_str(), L"StartTimer") == 0) return L"StartTimer";
     if (_wcsicmp(value.c_str(), L"ExecuteShortcut") == 0) return L"ExecuteShortcut";
     if (_wcsicmp(value.c_str(), L"ToggleCaffeine") == 0) return L"ToggleCaffeine";
     if (_wcsicmp(value.c_str(), L"StartEyedropper") == 0) return L"StartEyedropper";
-    return L"CopySnippet";
+    if (_wcsicmp(value.c_str(), L"StartWindowPin") == 0) return L"StartWindowPin";
+    return L"OpenSettings";
 }
 
 std::wstring NormalizeAccentColorMode(const std::wstring& value) {
@@ -290,9 +293,11 @@ UClockConfig ConfigManager::Load(const std::wstring& iniPath) {
     // [QuickAction]
     cfg.doubleClickAction = NormalizeDoubleClickAction(
         GetStr(ini, L"QuickAction", L"DoubleClickAction", cfg.doubleClickAction));
+    cfg.doubleClickSuppressNotification =
+        (GetInt(ini, L"QuickAction", L"DoubleClickSuppressNotification", 1) != 0);
     cfg.timerMinutes = std::clamp(GetInt(ini, L"QuickAction", L"TimerMinutes", cfg.timerMinutes), 1, 180);
-    cfg.wheelUpAction = NormalizeWheelAction(GetStr(ini, L"QuickAction", L"WheelUpAction", L"Timer"), L"Timer");
-    cfg.wheelDownAction = NormalizeWheelAction(GetStr(ini, L"QuickAction", L"WheelDownAction", L"Snippet"), L"Snippet");
+    cfg.wheelUpAction = NormalizeWheelAction(GetStr(ini, L"QuickAction", L"WheelUpAction", L"None"), L"None");
+    cfg.wheelDownAction = NormalizeWheelAction(GetStr(ini, L"QuickAction", L"WheelDownAction", L"None"), L"None");
     cfg.wheelStepMinutes = std::clamp(GetInt(ini, L"QuickAction", L"WheelStepMinutes", cfg.wheelStepMinutes), 1, 60);
     cfg.enableTimerNotification = (GetInt(ini, L"QuickAction", L"EnableTimerNotification", 1) != 0);
     cfg.confirmTimerCancel = (GetInt(ini, L"QuickAction", L"ConfirmTimerCancel", 0) != 0);
@@ -343,11 +348,13 @@ UClockConfig ConfigManager::Load(const std::wstring& iniPath) {
             NormalizeOptionalHexColor(GetStr(ini, L"QuickAction", key.c_str(), L""));
     }
 
-    cfg.menuShowSnippet = (GetInt(ini, L"QuickAction", L"MenuShowSnippet", 1) != 0);
+    cfg.menuShowSnippet = (GetInt(ini, L"QuickAction", L"MenuShowSnippet", 0) != 0);
     cfg.menuShowTimer = (GetInt(ini, L"QuickAction", L"MenuShowTimer", 1) != 0);
     cfg.menuShowShortcut = (GetInt(ini, L"QuickAction", L"MenuShowShortcut", 0) != 0);
     cfg.menuShowCaffeine = (GetInt(ini, L"QuickAction", L"MenuShowCaffeine", 0) != 0);
     cfg.menuShowEyedropper = (GetInt(ini, L"QuickAction", L"MenuShowEyedropper", 0) != 0);
+    cfg.menuShowWindowPin = (GetInt(ini, L"QuickAction", L"MenuShowWindowPin", 0) != 0);
+    cfg.windowPinAllowMultiple = (GetInt(ini, L"QuickAction", L"WindowPinAllowMultiple", 0) != 0);
 
     // [Advanced]
     cfg.targetElementName = GetStr(ini, L"Advanced", L"TargetElementName", L"");
@@ -358,8 +365,8 @@ UClockConfig ConfigManager::Load(const std::wstring& iniPath) {
 }
 
 bool ConfigManager::Save(const std::wstring& iniPath, const UClockConfig& cfg) {
-    const std::wstring normUp = NormalizeWheelAction(cfg.wheelUpAction, L"Timer");
-    const std::wstring normDown = NormalizeWheelAction(cfg.wheelDownAction, L"Snippet");
+    const std::wstring normUp = NormalizeWheelAction(cfg.wheelUpAction, L"None");
+    const std::wstring normDown = NormalizeWheelAction(cfg.wheelDownAction, L"None");
 
     std::vector<SnippetSlot> slotsToSave = cfg.snippetSlots;
     if (slotsToSave.empty()) {
@@ -398,9 +405,11 @@ bool ConfigManager::Save(const std::wstring& iniPath, const UClockConfig& cfg) {
         << L"; 親コンテナの最大高さ・余白制限を自動緩和する (1=有効 / 0=無効)\r\n"
         << L"RelaxParentClip=" << (cfg.relaxParentClip ? 1 : 0) << L"\r\n\r\n"
         << L"[QuickAction]\r\n"
-        << L"; ダブルクリック時の動作 (None / CopySnippet / StartTimer / ExecuteShortcut / ToggleCaffeine / StartEyedropper)\r\n"
+        << L"; ダブルクリック時の動作 (None / OpenSettings / CopySnippet / StartTimer / ExecuteShortcut / ToggleCaffeine / StartEyedropper / StartWindowPin)\r\n"
         << L"DoubleClickAction=" << NormalizeDoubleClickAction(cfg.doubleClickAction) << L"\r\n"
-        << L"; 上／下スクロール時の割り当て (None / Timer / Snippet / Shortcut / Caffeine / Eyedropper)\r\n"
+        << L"; ダブルクリック時の操作を優先させる (1=有効 / 0=無効)\r\n"
+        << L"DoubleClickSuppressNotification=" << (cfg.doubleClickSuppressNotification ? 1 : 0) << L"\r\n"
+        << L"; 上／下スクロール時の割り当て (None / Timer / Snippet / Shortcut / Caffeine / Eyedropper / WindowPin)\r\n"
         << L"WheelUpAction=" << normUp << L"\r\n"
         << L"WheelDownAction=" << normDown << L"\r\n"
         << L"; タイマー既定時間（分: 1〜180）\r\n"
@@ -451,7 +460,10 @@ bool ConfigManager::Save(const std::wstring& iniPath, const UClockConfig& cfg) {
         << L"MenuShowTimer=" << (cfg.menuShowTimer ? 1 : 0) << L"\r\n"
         << L"MenuShowShortcut=" << (cfg.menuShowShortcut ? 1 : 0) << L"\r\n"
         << L"MenuShowCaffeine=" << (cfg.menuShowCaffeine ? 1 : 0) << L"\r\n"
-        << L"MenuShowEyedropper=" << (cfg.menuShowEyedropper ? 1 : 0) << L"\r\n\r\n"
+        << L"MenuShowEyedropper=" << (cfg.menuShowEyedropper ? 1 : 0) << L"\r\n"
+        << L"MenuShowWindowPin=" << (cfg.menuShowWindowPin ? 1 : 0) << L"\r\n"
+        << L"; 複数ウィンドウの同時ピン留めを許可する (0=1件まで / 1=最大3件)\r\n"
+        << L"WindowPinAllowMultiple=" << (cfg.windowPinAllowMultiple ? 1 : 0) << L"\r\n\r\n"
         << L"[Advanced]\r\n"
         << L"; 特定の XAML 要素名を手動指定する場合に設定（通常は空欄）\r\n"
         << L"TargetElementName=" << cfg.targetElementName << L"\r\n"

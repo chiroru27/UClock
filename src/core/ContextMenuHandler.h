@@ -20,6 +20,11 @@ struct ContextMenuPaletteEntry {
     std::wstring hexText;   // "#RRGGBB" または空
 };
 
+struct ContextMenuPinnedWindowEntry {
+    uint64_t hwndValue = 0;
+    std::wstring title;
+};
+
 // 右クリック時に表示するコンテキストメニューのデータおよびコールバック群
 struct ContextMenuCallbacks {
     bool isStartupEnabled = false;
@@ -30,12 +35,15 @@ struct ContextMenuCallbacks {
     bool showShortcut = false;
     bool showCaffeine = false;
     bool showEyedropper = false;
+    bool showWindowPin = false;
+    bool allowMultipleWindowPin = false;
     int defaultTimerMinutes = 25;
     std::wstring timerStopLabel;
     std::wstring shortcutLabel;
     std::wstring caffeineDisableLabel;
     std::vector<ContextMenuSnippetEntry> snippetItems;
     std::array<ContextMenuPaletteEntry, 5> paletteItems{};
+    std::vector<ContextMenuPinnedWindowEntry> pinnedWindows;
 
     std::function<void()> onOpenSettings;
     std::function<void()> onOpenQuickAction;
@@ -46,6 +54,8 @@ struct ContextMenuCallbacks {
     std::function<void()> onDisableCaffeine;
     std::function<void()> onExtractColorToSlot1;
     std::function<void(int)> onCopyPaletteColor;
+    std::function<void()> onStartWindowPin;
+    std::function<void(uint64_t)> onUnpinWindow; // 0=すべて解除, 非0=指定 HWND を解除
     std::function<void()> onOpenConfig;
     std::function<void()> onReloadConfig;
     std::function<void()> onSearchClockElement;

@@ -29,6 +29,7 @@ enum class WheelActionKind {
     Shortcut,
     Caffeine,
     Eyedropper,
+    WindowPin,
 };
 
 inline WheelActionKind ParseWheelActionKind(const std::wstring& s) {
@@ -37,6 +38,7 @@ inline WheelActionKind ParseWheelActionKind(const std::wstring& s) {
     if (_wcsicmp(s.c_str(), L"Shortcut") == 0) return WheelActionKind::Shortcut;
     if (_wcsicmp(s.c_str(), L"Caffeine") == 0) return WheelActionKind::Caffeine;
     if (_wcsicmp(s.c_str(), L"Eyedropper") == 0) return WheelActionKind::Eyedropper;
+    if (_wcsicmp(s.c_str(), L"WindowPin") == 0) return WheelActionKind::WindowPin;
     return WheelActionKind::None;
 }
 
@@ -413,6 +415,11 @@ inline void SendStartEyedropperToLoader(
     });
 
     ipc::SignalLoaderCommandEvent();
+}
+
+// ウィンドウ最前面ピン留めの対象選択モード開始をローダーへ通知
+inline void SendStartWindowPinToLoader() {
+    ipc::SendLoaderCommand(ipc::LoaderCommandKind::StartWindowPin);
 }
 
 } // namespace uclock::core::detail

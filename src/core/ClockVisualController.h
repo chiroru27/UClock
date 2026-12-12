@@ -42,6 +42,11 @@ struct ElementSearchResult {
     std::wstring sampleText;  // 現在の表示テキスト
 };
 
+struct PinnedWindowInfo {
+    uint64_t hwndValue = 0;
+    std::wstring title;
+};
+
 // XAML タスクバー時計の検出・書式描画・クリップ解除・イベント管理・原状回復を担うコントローラ
 class ClockVisualController : public std::enable_shared_from_this<ClockVisualController> {
 public:
@@ -79,6 +84,10 @@ public:
 
     // ローダー側画面スポイトの結果を受信してパレット更新＆フィードバック表示
     void NotifyEyedropperResult(int resultMode, int slotIndex, uint32_t rgb24, const std::wstring& hexText);
+
+    // ローダー側ウィンドウ最前面ピン留めの結果・ピン留め中ウィンドウ一覧を受信して反映
+    // resultMode: 1=ON / 2=OFF / 3=権限不足 / -1=一覧のみ静かに同期（フィードバック非表示）
+    void NotifyWindowPinResult(int resultMode, const std::vector<PinnedWindowInfo>& pinnedWindows);
 
     // 終了シグナル (IPC) を発行して安全終了をトリガー
     void RequestShutdown();
@@ -121,6 +130,7 @@ private:
         None,
         Shortcut,
         Caffeine,
+        WindowPin,
     };
 
     // ポモドーロ・カフェイン・スポイトおよびスクロールクイックアクションの共有状態
@@ -155,6 +165,10 @@ private:
         std::chrono::steady_clock::time_point caffeineEndTime{};
         std::chrono::steady_clock::time_point hoverStartTime{};
 
+        // UClock 経由で最前面ピン留め中のウィンドウ情報（1 件以上で左側に赤ドットを常時表示）
+        int pinnedWindowCount = 0;
+        std::vector<PinnedWindowInfo> pinnedWindows;
+
         bool timerRunning = false;
         int timerTotalMinutes = 0;
         std::chrono::steady_clock::time_point timerEndTime{};
@@ -168,6 +182,8 @@ private:
         std::chrono::steady_clock::time_point feedbackUntil{};
 
         ULONGLONG lastInspectClickTick = 0;
+        bool pendingSingleClick = false;
+        ULONGLONG pendingSingleClickTick = 0;
         bool pointerOverClock = false;
         bool suppressNextLeftUp = false;
         std::wstring lastSentHintText;
@@ -193,14 +209,16 @@ private:
             winrt::Windows::UI::Xaml::Controls::Orientation::Vertical;
         winrt::Windows::UI::Xaml::HorizontalAlignment origPanelHorizontalAlignment =
             winrt::Windows::UI::Xaml::HorizontalAlignment::Stretch;
+        winrt::Windows::UI::Xaml::Media::Brush origPanelBackground{ nullptr };
         bool changedPanelOrientation = false;
         winrt::weak_ref<winrt::Windows::UI::Xaml::FrameworkElement> slotWidthContainer;
         double origSlotMinWidth = 0.0;
         double fixedSlotWidth = 0.0;
-        // 左側既存スペース内でポモドーロアイコン・カフェインドット・スポイト色見本を共存させるホスト Grid
+        // 左側既存スペース内でポモドーロアイコン・カフェインドット・ピン留めドット・スポイト色見本を共存させるホスト Grid
         winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::Grid> leftBadgeHost;
         winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::TextBlock> timerBadgeBlock;
         winrt::weak_ref<winrt::Windows::UI::Xaml::Shapes::Ellipse> caffeineDot;
+        winrt::weak_ref<winrt::Windows::UI::Xaml::Shapes::Ellipse> pinDot;
         winrt::weak_ref<winrt::Windows::UI::Xaml::Shapes::Ellipse> pickedColorDot;
 
         // 定型テキストスロット／絵の具パレット共用の 2 段 XAML レイアウト
@@ -261,9 +279,11 @@ private:
         winrt::event_token timerTickToken{};
         winrt::Windows::UI::Xaml::Controls::MenuFlyout activeMenuFlyout{ nullptr };
         winrt::Windows::UI::Xaml::DispatcherTimer menuShiftWatchTimer{ nullptr };
+        winrt::Windows::UI::Xaml::DispatcherTimer singleClickDelayTimer{ nullptr };
         int currentTickIntervalMs = 0;
         bool largeTimerFontActive = false;
         int64_t textChangedCallbackToken = 0;
+        winrt::event_token contextRequestedToken{};
         winrt::Windows::UI::Xaml::Input::RightTappedEventHandler rightTappedHandler{ nullptr };
         winrt::Windows::UI::Xaml::Input::PointerEventHandler pointerWheelHandler{ nullptr };
         winrt::Windows::UI::Xaml::Input::PointerEventHandler pointerEnteredHandler{ nullptr };
@@ -295,6 +315,8 @@ private:
     void SetCaffeineEnabledWithDuration(bool enabled, int overrideMaxMinutes);
     void CopyPaletteColor(int slotIndex);
     void RequestStartEyedropper(int slotIndex, bool hasClockException, int wheelEnterDir);
+    void RequestStartWindowPin();
+    void RequestUnpinWindow(uint64_t hwndValue);
     void RequestConfirmOrCancelTimer(const UClockConfig& cfg);
     void HandleWheelInput(int delta, const UClockConfig& cfg);
     void HandlePointerEntered();
@@ -303,6 +325,8 @@ private:
     bool TryHandleUiThreadMouseWheel(int delta);
     bool TryConsumeLeftMouseDown();
     bool TryConsumeLeftMouseUp();
+    void StartDeferredSingleClickTimerOnUiThread();
+    void StopDeferredSingleClickTimerOnUiThread();
     void HandleDoubleTapped(const UClockConfig& cfg);
     void SetNativeToolTipsSuppressed(ClockBinding& binding, bool suppress);
     void SyncHintTooltip(const std::wstring& hintText);

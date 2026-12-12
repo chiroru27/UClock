@@ -120,6 +120,7 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
     std::wstring hintText;
     bool showLeftBadge = false;
     bool showCaffeineDot = false;
+    bool showPinDot = false;
     bool showPickedColorDot = false;
     uint32_t pickedDotRgb = 0;
     bool showSnippetOverlay = false;
@@ -305,6 +306,7 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
                         m_qa.chargeDelta = 0;
                         showLeftBadge = m_qa.timerRunning;
                         showCaffeineDot = m_qa.caffeineEnabled;
+                        showPinDot = (m_qa.pinnedWindowCount > 0);
                     }
                 } else if (m_qa.chargeLockedUntilExit) {
                     showChargeOverlay = false;
@@ -313,6 +315,7 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
                     m_qa.chargeDelta = 0;
                     showLeftBadge = m_qa.timerRunning;
                     showCaffeineDot = m_qa.caffeineEnabled;
+                    showPinDot = (m_qa.pinnedWindowCount > 0);
                 } else {
                     desiredTickMs = std::min(desiredTickMs, 16); // チャージ中も 60fps で滑らか補間
                 }
@@ -323,28 +326,42 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
                 // スポイトオーバーレイ稼働中はローダー側のカーソル追従ライブプレビューを使用するため二重表示を防ぐ
                 hintText.clear();
             } else {
-                // 通常時計表示（タイマー稼働中は⏱、カフェイン有効中はオレンジドットを左スペースへ配置）
+                // 通常時計表示（タイマー稼働中は⏱、カフェインはオレンジドット、ピン留めは赤ドットを左スペースへ配置）
                 showLeftBadge = m_qa.timerRunning;
                 showCaffeineDot = m_qa.caffeineEnabled;
+                showPinDot = (m_qa.pinnedWindowCount > 0);
                 if (m_qa.timerRunning) {
                     desiredTickMs = std::min(desiredTickMs, 250);
                 }
 
-                // カフェイン有効中に通常時計へホバーした場合はスリープ抑止ステータス付きヒントを表示
-                if (m_qa.caffeineEnabled && m_qa.pointerOverClock && m_qa.hoverStartTime.time_since_epoch().count() > 0) {
+                // カフェイン有効中またはピン留め中に通常時計へホバーした場合はステータス付きヒントを表示
+                if ((m_qa.caffeineEnabled || m_qa.pinnedWindowCount > 0) &&
+                    m_qa.pointerOverClock &&
+                    m_qa.hoverStartTime.time_since_epoch().count() > 0) {
                     desiredTickMs = std::min(desiredTickMs, 250);
                     const auto hoverMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                         now - m_qa.hoverStartTime).count();
                     if (hoverMs >= 380) {
                         suppressNativeTip = true;
-                        std::wstring status = L"スリープ抑止中（カフェイン有効";
-                        if (m_qa.caffeineHasDeadline) {
-                            const int remainSec = static_cast<int>(
-                                std::chrono::duration_cast<std::chrono::seconds>(m_qa.caffeineEndTime - now).count());
-                            status += L"・残り " + FormatCaffeineRemaining(remainSec);
+                        std::wstring tip = ClockFormatter::FormatNow(L"yyyy年m月d日 (ddd)", cfg.locale);
+                        if (m_qa.caffeineEnabled) {
+                            std::wstring status = L"スリープ抑止中（カフェイン有効";
+                            if (m_qa.caffeineHasDeadline) {
+                                const int remainSec = static_cast<int>(
+                                    std::chrono::duration_cast<std::chrono::seconds>(m_qa.caffeineEndTime - now).count());
+                                status += L"・残り " + FormatCaffeineRemaining(remainSec);
+                            }
+                            status += L"）";
+                            tip += L"\n" + status;
                         }
-                        status += L"）";
-                        hintText = ClockFormatter::FormatNow(L"yyyy年m月d日 (ddd)", cfg.locale) + L"\n" + status;
+                        if (m_qa.pinnedWindowCount > 0) {
+                            if (m_qa.pinnedWindows.size() == 1 && !m_qa.pinnedWindows[0].title.empty()) {
+                                tip += L"\n最前面ピン留め中（" + m_qa.pinnedWindows[0].title + L"）";
+                            } else {
+                                tip += L"\n最前面ピン留め中（" + std::to_wstring(m_qa.pinnedWindowCount) + L" 件）";
+                            }
+                        }
+                        hintText = std::move(tip);
                     }
                 }
             }
@@ -563,9 +580,12 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
                 chargeTb.FontSize(maxIconSize);
             }
 
-            const wchar_t* chargeGlyph = (overlayChargeKind == ChargeKind::Caffeine)
-                ? L"\uEC32"  // Cafe (モノクロ線画コーヒーカップ)
-                : L"\uE945"; // LightningBolt (コンテキストメニューのショートカットアイコンと統一)
+            const wchar_t* chargeGlyph = L"\uE945"; // LightningBolt (ショートカット)
+            if (overlayChargeKind == ChargeKind::Caffeine) {
+                chargeGlyph = L"\uEC32"; // Cafe (モノクロ線画コーヒーカップ)
+            } else if (overlayChargeKind == ChargeKind::WindowPin) {
+                chargeGlyph = L"\uE718"; // Pin (ウィンドウ最前面ピン留め)
+            }
             if (std::wstring_view(chargeTb.Text()) != chargeGlyph) {
                 chargeTb.Text(chargeGlyph);
             }
@@ -621,8 +641,8 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
         }
     }
 
-    // 左側既存スペース内のバッジ表示（ポモドーロ⏱ / カフェインオレンジドット / スポイト色ドット）
-    const bool anyLeftBadge = !useOverlay && (showLeftBadge || showCaffeineDot || showPickedColorDot);
+    // 左側既存スペース内のバッジ表示（ポモドーロ⏱ / カフェインオレンジドット / ピン留め赤ドット / スポイト色ドット）
+    const bool anyLeftBadge = !useOverlay && (showLeftBadge || showCaffeineDot || showPinDot || showPickedColorDot);
     if (auto leftHost = binding.leftBadgeHost.get()) {
         const auto hVis = anyLeftBadge ? xaml::Visibility::Visible : xaml::Visibility::Collapsed;
         if (leftHost.Visibility() != hVis) {
@@ -654,6 +674,13 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
                 cafDot.HorizontalAlignment(xaml::HorizontalAlignment::Right);
                 cafDot.VerticalAlignment(xaml::VerticalAlignment::Top);
                 cafDot.Margin(xaml::Thickness{ 0.0, -1.0, -2.0, 0.0 });
+            } else if (showPinDot) {
+                // カフェイン＋ピン留め同時有効時は既存スペース内で縦に 2 つ並べる（上＝オレンジ）
+                cafDot.Width(5.0);
+                cafDot.Height(5.0);
+                cafDot.HorizontalAlignment(xaml::HorizontalAlignment::Center);
+                cafDot.VerticalAlignment(xaml::VerticalAlignment::Center);
+                cafDot.Margin(xaml::Thickness{ 0.0, 0.0, 0.0, 13.0 });
             } else {
                 // カフェイン単独時は左側の上下中央に直径 5.5px のオレンジドットを配置
                 cafDot.Width(5.5);
@@ -661,6 +688,37 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
                 cafDot.HorizontalAlignment(xaml::HorizontalAlignment::Center);
                 cafDot.VerticalAlignment(xaml::VerticalAlignment::Center);
                 cafDot.Margin(xaml::Thickness{ 0.0, 0.0, 0.0, 0.0 });
+            }
+        }
+    }
+    if (auto pinDot = binding.pinDot.get()) {
+        const bool vis = (showPinDot && !useOverlay && !showPickedColorDot);
+        const auto pVis = vis ? xaml::Visibility::Visible : xaml::Visibility::Collapsed;
+        if (pinDot.Visibility() != pVis) {
+            pinDot.Visibility(pVis);
+        }
+        if (vis) {
+            if (showLeftBadge) {
+                // ポモドーロ稼働中と重なった場合は、⏱アイコンの右下隅に小さく添えてカフェインと干渉しないようにする
+                pinDot.Width(4.5);
+                pinDot.Height(4.5);
+                pinDot.HorizontalAlignment(xaml::HorizontalAlignment::Right);
+                pinDot.VerticalAlignment(xaml::VerticalAlignment::Bottom);
+                pinDot.Margin(xaml::Thickness{ 0.0, 0.0, -2.0, -1.0 });
+            } else if (showCaffeineDot) {
+                // カフェイン＋ピン留め同時有効時は既存スペース内で縦に 2 つ並べる（下＝ピンク）
+                pinDot.Width(5.0);
+                pinDot.Height(5.0);
+                pinDot.HorizontalAlignment(xaml::HorizontalAlignment::Center);
+                pinDot.VerticalAlignment(xaml::VerticalAlignment::Center);
+                pinDot.Margin(xaml::Thickness{ 0.0, 13.0, 0.0, 0.0 });
+            } else {
+                // ピン留め単独時は左側の上下中央に直径 5.5px の赤ドットを配置
+                pinDot.Width(5.5);
+                pinDot.Height(5.5);
+                pinDot.HorizontalAlignment(xaml::HorizontalAlignment::Center);
+                pinDot.VerticalAlignment(xaml::VerticalAlignment::Center);
+                pinDot.Margin(xaml::Thickness{ 0.0, 0.0, 0.0, 0.0 });
             }
         }
     }
@@ -929,6 +987,10 @@ void ClockVisualController::RestoreBindingOnUiThread(ClockBinding& binding) {
             binding.menuShiftWatchTimer.Stop();
             binding.menuShiftWatchTimer = nullptr;
         }
+        if (binding.singleClickDelayTimer) {
+            binding.singleClickDelayTimer.Stop();
+            binding.singleClickDelayTimer = nullptr;
+        }
         if (binding.activeMenuFlyout) {
             binding.activeMenuFlyout.Hide();
             binding.activeMenuFlyout = nullptr;
@@ -945,6 +1007,10 @@ void ClockVisualController::RestoreBindingOnUiThread(ClockBinding& binding) {
             binding.mouseHook = nullptr;
         }
         if (auto target = binding.eventTarget.get()) {
+            if (binding.contextRequestedToken.value != 0) {
+                target.ContextRequested(binding.contextRequestedToken);
+                binding.contextRequestedToken = {};
+            }
             if (binding.rightTappedHandler) {
                 target.RemoveHandler(
                     xaml::UIElement::RightTappedEvent(),
@@ -1003,12 +1069,15 @@ void ClockVisualController::RestoreBindingOnUiThread(ClockBinding& binding) {
             if (binding.changedPanelOrientation) {
                 hostPanel.Orientation(binding.origPanelOrientation);
                 hostPanel.HorizontalAlignment(binding.origPanelHorizontalAlignment);
+                hostPanel.Background(binding.origPanelBackground);
+                binding.origPanelBackground = nullptr;
                 binding.changedPanelOrientation = false;
             }
         }
         binding.leftBadgeHost = nullptr;
         binding.timerBadgeBlock = nullptr;
         binding.caffeineDot = nullptr;
+        binding.pinDot = nullptr;
         binding.pickedColorDot = nullptr;
         binding.snippetPanel = nullptr;
         binding.snippetIconBlock = nullptr;

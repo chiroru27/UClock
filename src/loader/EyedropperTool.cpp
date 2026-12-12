@@ -1,4 +1,5 @@
 #include "loader/EyedropperTool.h"
+#include "loader/ScreenPickHelper.h"
 #include "common/Logger.h"
 
 #include <dwmapi.h>
@@ -18,7 +19,7 @@ namespace uclock::loader {
 namespace {
 
 constexpr wchar_t kOverlayWndClass[] = L"UClock_EyedropperCursorCatcher_v2";
-constexpr wchar_t kPreviewWndClass[] = L"UClock_EyedropperPreview_v1";
+constexpr wchar_t kPreviewWndClass[] = L"UClock_EyedropperPreview_v2";
 constexpr int kCursorCatcherSize = 48;
 constexpr UINT_PTR kCloseDelayTimerId = 1;
 constexpr UINT kMsgEyedropperMove = WM_APP + 1;
@@ -100,20 +101,6 @@ LRESULT CALLBACK EyedropperLowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
-bool IsSystemLightTheme() {
-    DWORD value = 0;
-    DWORD size = sizeof(value);
-    const LSTATUS st = RegGetValueW(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-        L"SystemUsesLightTheme",
-        RRF_RT_REG_DWORD,
-        nullptr,
-        &value,
-        &size);
-    return (st == ERROR_SUCCESS && value != 0);
-}
-
 bool CopyUnicodeToClipboard(const std::wstring& text) {
     if (!OpenClipboard(nullptr)) {
         return false;
@@ -164,23 +151,52 @@ struct EyedropperSession {
 
     HWND overlayHwnd = nullptr;
     HWND previewHwnd = nullptr;
-    HFONT previewFont = nullptr;
-    UINT previewDpi = 96;
+    HFONT titleFont = nullptr;
+    HFONT subFont = nullptr;
+    HFONT badgeFont = nullptr;
+    HFONT glyphFont = nullptr;
+    UINT previewDpi = 0;
+    bool cachedIsLightTheme = false;
+    bool themeInitialized = false;
 
     bool cursorInClockRect = false;
     bool previewHasColor = true;
     uint32_t currentRgb = 0;
     std::wstring currentHex = L"#000000";
-    std::wstring previewLabel = L"#000000";
+    std::wstring titleLine = L"#000000";
+    std::wstring badgeText = L"パレット 1";
+    std::wstring hintText = L"クリックで取得";
+
+    int cachedW = 220;
+    int cachedH = 56;
+    int cachedBadgeW = 0;
+    bool layoutDirty = true;
+    int lastMeasuredSlot = -1;
+    bool lastMeasuredInClock = false;
+    bool lastMeasuredHasColor = false;
 
     EyedropperOutcome outcome = EyedropperOutcome::Cancelled;
     bool finished = false;
 
+    void DestroyFonts() {
+        if (titleFont) { DeleteObject(titleFont); titleFont = nullptr; }
+        if (subFont) { DeleteObject(subFont); subFont = nullptr; }
+        if (badgeFont) { DeleteObject(badgeFont); badgeFont = nullptr; }
+        if (glyphFont) { DeleteObject(glyphFont); glyphFont = nullptr; }
+    }
+
     ~EyedropperSession() {
-        if (previewFont) DeleteObject(previewFont);
+        DestroyFonts();
         if (snapDc && oldBmp) SelectObject(snapDc, oldBmp);
         if (snapBmp) DeleteObject(snapBmp);
         if (snapDc) DeleteDC(snapDc);
+    }
+
+    void EnsureThemeCached() {
+        if (!themeInitialized) {
+            cachedIsLightTheme = IsSystemLightTheme();
+            themeInitialized = true;
+        }
     }
 
     int CurrentSlot() const {
@@ -265,21 +281,44 @@ struct EyedropperSession {
 
     void EnsurePreviewFont(UINT dpi) {
         if (dpi == 0) dpi = 96;
-        if (previewFont && previewDpi == dpi) return;
-        if (previewFont) {
-            DeleteObject(previewFont);
-            previewFont = nullptr;
-        }
-        previewDpi = dpi;
+        if (titleFont && previewDpi == dpi) return;
+        DestroyFonts();
+
         NONCLIENTMETRICSW ncm{};
         ncm.cbSize = sizeof(ncm);
+        LOGFONTW baseLf{};
         if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
-            ncm.lfMessageFont.lfHeight = -MulDiv(9, static_cast<int>(dpi), 72);
-            ncm.lfMessageFont.lfWeight = FW_SEMIBOLD;
-            previewFont = CreateFontIndirectW(&ncm.lfMessageFont);
+            baseLf = ncm.lfMessageFont;
         } else {
-            previewFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+            wcsncpy_s(baseLf.lfFaceName, L"Segoe UI", _TRUNCATE);
+            baseLf.lfCharSet = DEFAULT_CHARSET;
         }
+        baseLf.lfQuality = CLEARTYPE_QUALITY;
+
+        LOGFONTW tLf = baseLf;
+        tLf.lfHeight = -MulDiv(10, static_cast<int>(dpi), 72);
+        tLf.lfWeight = FW_SEMIBOLD;
+        titleFont = CreateFontIndirectW(&tLf);
+
+        LOGFONTW sLf = baseLf;
+        sLf.lfHeight = -MulDiv(17, static_cast<int>(dpi), 144); // 8.5pt
+        sLf.lfWeight = FW_NORMAL;
+        subFont = CreateFontIndirectW(&sLf);
+
+        LOGFONTW bLf = baseLf;
+        bLf.lfHeight = -MulDiv(8, static_cast<int>(dpi), 72);
+        bLf.lfWeight = FW_SEMIBOLD;
+        badgeFont = CreateFontIndirectW(&bLf);
+
+        glyphFont = CreateFontW(
+            -MulDiv(15, static_cast<int>(dpi), 72),
+            0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+            L"Segoe Fluent Icons");
+
+        previewDpi = dpi;
+        layoutDirty = true;
     }
 
     void UpdateCursorShape() const {
@@ -307,70 +346,88 @@ struct EyedropperSession {
         UpdateCursorShape();
 
         const int slotNo = CurrentSlot() + 1;
+        badgeText = L"パレット " + std::to_wstring(slotNo);
         if (cursorInClockRect) {
             if (CurrentSlotHasColor()) {
                 previewHasColor = true;
                 currentRgb = CurrentSlotRgb();
                 currentHex = CurrentSlotHex();
-                previewLabel = L"パレット" + std::to_wstring(slotNo) + L": " + currentHex + L" (クリックでコピー)";
+                titleLine = currentHex;
+                hintText = L"クリックでコピー  ・  右クリックで中止";
             } else {
                 previewHasColor = false;
                 currentRgb = 0;
                 currentHex.clear();
-                previewLabel = L"パレット" + std::to_wstring(slotNo) + L" (空) — 画面の色をクリック";
+                titleLine = L"未登録";
+                hintText = L"画面の色をクリックして登録";
             }
         } else {
             previewHasColor = true;
             currentRgb = SamplePixelAtScreen(pt.x, pt.y);
             currentHex = FormatHexColor(currentRgb);
-            previewLabel = currentHex + L" → パレット" + std::to_wstring(slotNo);
+            titleLine = currentHex;
+            hintText = L"クリックで取得  ・  ホイールで切替";
+        }
+
+        if (slotNo != lastMeasuredSlot ||
+            cursorInClockRect != lastMeasuredInClock ||
+            previewHasColor != lastMeasuredHasColor) {
+            lastMeasuredSlot = slotNo;
+            lastMeasuredInClock = cursorInClockRect;
+            lastMeasuredHasColor = previewHasColor;
+            layoutDirty = true;
         }
 
         if (!previewHwnd || !IsWindow(previewHwnd)) return;
-
-        HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        GetMonitorInfoW(hMon, &mi);
 
         UINT dpi = GetDpiForWindow(previewHwnd);
         if (dpi == 0) dpi = 96;
         EnsurePreviewFont(dpi);
 
-        const int pad = MulDiv(8, static_cast<int>(dpi), 96);
-        const int h = MulDiv(34, static_cast<int>(dpi), 96);
-        const int swW = previewHasColor ? (h - pad * 2 + MulDiv(6, static_cast<int>(dpi), 96)) : 0;
+        if (layoutDirty) {
+            const int S = static_cast<int>(dpi);
+            auto Sc = [S](int px) { return MulDiv(px, S, 96); };
+            const int padX = Sc(12);
+            const int iconBox = Sc(30);
+            const int iconGap = Sc(10);
+            int line1W = Sc(100);
+            int line2W = Sc(160);
+            cachedBadgeW = 0;
 
-        int textW = MulDiv(72, static_cast<int>(dpi), 96);
-        HDC hdc = GetDC(previewHwnd);
-        if (hdc) {
-            HGDIOBJ oldF = SelectObject(hdc, previewFont);
-            RECT trc{ 0, 0, 0, 0 };
-            DrawTextW(hdc, previewLabel.c_str(), static_cast<int>(previewLabel.size()), &trc,
-                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-            textW = trc.right - trc.left;
-            SelectObject(hdc, oldF);
-            ReleaseDC(previewHwnd, hdc);
+            HDC hdc = GetDC(previewHwnd);
+            if (hdc) {
+                HGDIOBJ oldF = titleFont ? SelectObject(hdc, titleFont) : nullptr;
+                // HEX 文字列は 7 文字固定のため代表幅（#FFFFFF）も加味して移動中の幅ブレを防ぐ
+                const std::wstring sampleTitle = previewHasColor ? L"#FFFFFF" : titleLine;
+                RECT r1{ 0, 0, 0, 0 };
+                DrawTextW(hdc, sampleTitle.c_str(), static_cast<int>(sampleTitle.size()), &r1, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                line1W = r1.right - r1.left;
+
+                int badgeTotalW = 0;
+                if (!badgeText.empty()) {
+                    if (badgeFont) SelectObject(hdc, badgeFont);
+                    RECT rb{ 0, 0, 0, 0 };
+                    DrawTextW(hdc, badgeText.c_str(), static_cast<int>(badgeText.size()), &rb, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                    cachedBadgeW = (rb.right - rb.left) + Sc(12);
+                    badgeTotalW = cachedBadgeW + Sc(7);
+                }
+
+                if (subFont) SelectObject(hdc, subFont);
+                RECT r2{ 0, 0, 0, 0 };
+                DrawTextW(hdc, hintText.c_str(), static_cast<int>(hintText.size()), &r2, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                line2W = badgeTotalW + (r2.right - r2.left);
+
+                if (oldF) SelectObject(hdc, oldF);
+                ReleaseDC(previewHwnd, hdc);
+            }
+
+            const int contentW = std::clamp(std::max(line1W, line2W), Sc(160), Sc(340));
+            cachedW = padX + iconBox + iconGap + contentW + padX;
+            cachedH = Sc(56);
+            layoutDirty = false;
         }
 
-        const int w = pad * 2 + swW + textW + MulDiv(4, static_cast<int>(dpi), 96);
-        const int offset = MulDiv(18, static_cast<int>(dpi), 96);
-        const int edge = MulDiv(6, static_cast<int>(dpi), 96);
-
-        int px = pt.x + offset;
-        int py = pt.y + offset;
-        if (px + w > mi.rcMonitor.right - edge) {
-            px = pt.x - w - offset;
-        }
-        if (py + h > mi.rcMonitor.bottom - edge) {
-            py = pt.y - h - offset;
-        }
-
-        SetWindowPos(
-            previewHwnd,
-            HWND_TOPMOST,
-            px, py, w, h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        PositionFloatingTipNearPoint(previewHwnd, pt, cachedW, cachedH, dpi);
         InvalidateRect(previewHwnd, nullptr, FALSE);
         UpdateWindow(previewHwnd);
     }
@@ -390,8 +447,7 @@ LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
         sess = reinterpret_cast<EyedropperSession*>(cs->lpCreateParams);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(sess));
-        const DWORD cornerPref = 3; // DWMWCP_ROUNDSMALL
-        DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &cornerPref, sizeof(cornerPref));
+        ApplyRoundedTipCorners(hwnd);
         return 0;
     }
     case WM_ERASEBKGND:
@@ -399,69 +455,134 @@ LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
-        if (sess && hdc) {
-            RECT rc{};
-            GetClientRect(hwnd, &rc);
-            const int w = rc.right - rc.left;
-            const int h = rc.bottom - rc.top;
-            if (w > 0 && h > 0) {
-                HDC memDc = CreateCompatibleDC(hdc);
-                HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
-                HDC drawDc = (memDc && memBmp) ? memDc : hdc;
-                HGDIOBJ oldBmp = (memDc && memBmp) ? SelectObject(memDc, memBmp) : nullptr;
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        const int w = rc.right - rc.left;
+        const int h = rc.bottom - rc.top;
+        if (sess && hdc && w > 0 && h > 0) {
+            HDC memDc = CreateCompatibleDC(hdc);
+            HBITMAP memBmp = memDc ? CreateCompatibleBitmap(hdc, w, h) : nullptr;
+            if (memDc && memBmp) {
+                HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
 
-                const bool isLight = IsSystemLightTheme();
-                const COLORREF bgCol = isLight ? RGB(249, 249, 249) : RGB(38, 38, 38);
-                const COLORREF borderCol = isLight ? RGB(200, 200, 200) : RGB(84, 84, 84);
-                const COLORREF textCol = isLight ? RGB(26, 26, 26) : RGB(245, 245, 245);
+                sess->EnsureThemeCached();
+                const bool isLight = sess->cachedIsLightTheme;
+                const int dpi = (sess->previewDpi > 0) ? static_cast<int>(sess->previewDpi) : 96;
+                auto Sc = [dpi](int px) { return MulDiv(px, dpi, 96); };
 
+                const COLORREF bgCol = isLight ? RGB(251, 251, 251) : RGB(40, 40, 44);
+                const COLORREF borderCol = isLight ? RGB(208, 208, 212) : RGB(82, 82, 88);
+                const COLORREF titleCol = isLight ? RGB(24, 24, 26) : RGB(246, 246, 248);
+                const COLORREF hintCol = isLight ? RGB(96, 96, 102) : RGB(182, 182, 190);
+                const COLORREF iconWellBg = isLight ? RGB(240, 242, 245) : RGB(54, 54, 60);
+
+                RECT localRc{ 0, 0, w, h };
                 HBRUSH bgBr = CreateSolidBrush(bgCol);
-                FillRect(drawDc, &rc, bgBr);
+                FillRect(memDc, &localRc, bgBr);
                 DeleteObject(bgBr);
 
                 HBRUSH bdBr = CreateSolidBrush(borderCol);
-                FrameRect(drawDc, &rc, bdBr);
+                FrameRect(memDc, &localRc, bdBr);
                 DeleteObject(bdBr);
 
-                const int dpi = static_cast<int>(sess->previewDpi ? sess->previewDpi : 96);
-                const int pad = MulDiv(8, dpi, 96);
-                int textLeft = pad;
+                const int padX = Sc(12);
+                const int iconBox = Sc(30);
+                const int iconX = padX;
+                const int iconY = (h - iconBox) / 2;
 
+                // 左側アイコンエリア（色あり＝角丸色見本、未登録＝角丸枠＋スポイト記号）
                 if (sess->previewHasColor) {
-                    const int swSz = h - pad * 2;
-                    RECT swRc{ pad, pad, pad + swSz, pad + swSz };
                     const COLORREF pickedCr = RGB(
                         (sess->currentRgb >> 16) & 0xFF,
                         (sess->currentRgb >> 8) & 0xFF,
                         sess->currentRgb & 0xFF);
+                    const COLORREF swBorder = isLight ? RGB(150, 154, 162) : RGB(195, 198, 206);
+                    HPEN swPen = CreatePen(PS_SOLID, 1, swBorder);
                     HBRUSH swBr = CreateSolidBrush(pickedCr);
-                    FillRect(drawDc, &swRc, swBr);
+                    HGDIOBJ oldPen = SelectObject(memDc, swPen);
+                    HGDIOBJ oldBr = SelectObject(memDc, swBr);
+                    RoundRect(memDc, iconX, iconY, iconX + iconBox, iconY + iconBox, Sc(7), Sc(7));
+                    SelectObject(memDc, oldBr);
+                    SelectObject(memDc, oldPen);
                     DeleteObject(swBr);
-                    HBRUSH swBd = CreateSolidBrush(isLight ? RGB(110, 110, 110) : RGB(220, 220, 220));
-                    FrameRect(drawDc, &swRc, swBd);
-                    DeleteObject(swBd);
-                    textLeft = swRc.right + MulDiv(6, dpi, 96);
+                    DeleteObject(swPen);
+                } else {
+                    HBRUSH wellBr = CreateSolidBrush(iconWellBg);
+                    HGDIOBJ oldPen = SelectObject(memDc, GetStockObject(NULL_PEN));
+                    HGDIOBJ oldBr = SelectObject(memDc, wellBr);
+                    RoundRect(memDc, iconX, iconY, iconX + iconBox, iconY + iconBox, Sc(7), Sc(7));
+                    SelectObject(memDc, oldBr);
+                    SelectObject(memDc, oldPen);
+                    DeleteObject(wellBr);
+
+                    RECT glyphRc{ iconX, iconY, iconX + iconBox, iconY + iconBox };
+                    HGDIOBJ oldG = sess->glyphFont ? SelectObject(memDc, sess->glyphFont) : nullptr;
+                    SetBkMode(memDc, TRANSPARENT);
+                    SetTextColor(memDc, isLight ? RGB(88, 94, 104) : RGB(205, 208, 216));
+                    DrawTextW(memDc, L"\uEF3C", 1, &glyphRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    if (oldG) SelectObject(memDc, oldG);
                 }
 
-                RECT txRc{ textLeft, 0, w - pad, h };
-                HGDIOBJ oldF = SelectObject(drawDc, sess->previewFont);
-                SetTextColor(drawDc, textCol);
-                SetBkMode(drawDc, TRANSPARENT);
-                DrawTextW(
-                    drawDc,
-                    sess->previewLabel.c_str(),
-                    static_cast<int>(sess->previewLabel.size()),
-                    &txRc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                SelectObject(drawDc, oldF);
+                const int textX = iconX + iconBox + Sc(10);
+                const int textRight = w - padX;
+                const int row1Top = Sc(8);
+                const int row1Bottom = Sc(28);
+                const int row2Top = Sc(30);
+                const int row2Bottom = h - Sc(8);
 
-                if (memDc && memBmp) {
-                    BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
-                    SelectObject(memDc, oldBmp);
+                SetBkMode(memDc, TRANSPARENT);
+
+                // 1 行目: カラーコード（SemiBold）
+                HGDIOBJ oldF = sess->titleFont ? SelectObject(memDc, sess->titleFont) : nullptr;
+                RECT r1{ textX, row1Top, textRight, row1Bottom };
+                SetTextColor(memDc, titleCol);
+                DrawTextW(memDc, sess->titleLine.c_str(), static_cast<int>(sess->titleLine.size()), &r1,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+                // 2 行目: パレット番号ピルバッジ ＋ 操作案内
+                int hintX = textX;
+                if (!sess->badgeText.empty() && sess->cachedBadgeW > 0) {
+                    const COLORREF pillBg = isLight ? RGB(236, 240, 246) : RGB(58, 60, 66);
+                    const COLORREF pillBd = isLight ? RGB(208, 214, 224) : RGB(92, 96, 106);
+                    const COLORREF pillFg = isLight ? RGB(60, 70, 86) : RGB(214, 218, 226);
+
+                    const int badgeH = Sc(17);
+                    const int badgeY = row2Top + std::max(0, ((row2Bottom - row2Top) - badgeH) / 2);
+                    RECT pillRc{ textX, badgeY, std::min(textRight, textX + sess->cachedBadgeW), badgeY + badgeH };
+
+                    HPEN pPen = CreatePen(PS_SOLID, 1, pillBd);
+                    HBRUSH pBr = CreateSolidBrush(pillBg);
+                    HGDIOBJ oldP = SelectObject(memDc, pPen);
+                    HGDIOBJ oldB = SelectObject(memDc, pBr);
+                    RoundRect(memDc, pillRc.left, pillRc.top, pillRc.right, pillRc.bottom, Sc(6), Sc(6));
+                    SelectObject(memDc, oldB);
+                    SelectObject(memDc, oldP);
+                    DeleteObject(pBr);
+                    DeleteObject(pPen);
+
+                    if (sess->badgeFont) SelectObject(memDc, sess->badgeFont);
+                    SetTextColor(memDc, pillFg);
+                    DrawTextW(memDc, sess->badgeText.c_str(), static_cast<int>(sess->badgeText.size()), &pillRc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                    hintX = pillRc.right + Sc(7);
                 }
-                if (memBmp) DeleteObject(memBmp);
-                if (memDc) DeleteDC(memDc);
+
+                if (hintX < textRight) {
+                    if (sess->subFont) SelectObject(memDc, sess->subFont);
+                    RECT r2{ hintX, row2Top, textRight, row2Bottom };
+                    SetTextColor(memDc, hintCol);
+                    DrawTextW(memDc, sess->hintText.c_str(), static_cast<int>(sess->hintText.size()), &r2,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                }
+
+                if (oldF) SelectObject(memDc, oldF);
+
+                BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+                SelectObject(memDc, oldBmp);
             }
+            if (memBmp) DeleteObject(memBmp);
+            if (memDc) DeleteDC(memDc);
         }
         EndPaint(hwnd, &ps);
         return 0;
@@ -689,6 +810,7 @@ void RunEyedropperThread(
 
     WNDCLASSEXW prWc{};
     prWc.cbSize = sizeof(prWc);
+    prWc.style = CS_DROPSHADOW;
     prWc.lpfnWndProc = PreviewWndProc;
     prWc.hInstance = hInstance;
     prWc.hCursor = LoadCursorW(nullptr, IDC_CROSS);

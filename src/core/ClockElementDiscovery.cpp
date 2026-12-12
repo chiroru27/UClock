@@ -1088,8 +1088,11 @@ void ClockVisualController::TryAttachElementOnUiThread(
                     binding->hostStackPanel = hostPanel;
                     binding->origPanelOrientation = hostPanel.Orientation();
                     binding->origPanelHorizontalAlignment = hostPanel.HorizontalAlignment();
+                    binding->origPanelBackground = hostPanel.Background();
                     hostPanel.Orientation(controls::Orientation::Horizontal);
                     hostPanel.HorizontalAlignment(xaml::HorizontalAlignment::Center);
+                    // 左バッジ周囲の隙間がタスクバーへ右クリック貫通しないよう透明ブラシで当たり判定を確保
+                    hostPanel.Background(media::SolidColorBrush(winrt::Windows::UI::Colors::Transparent()));
                     binding->changedPanelOrientation = true;
 
                     // StackPanel の直上コンテナを固定幅スロットとして使い、
@@ -1108,6 +1111,7 @@ void ClockVisualController::TryAttachElementOnUiThread(
                     leftBadgeHost.VerticalAlignment(xaml::VerticalAlignment::Center);
                     leftBadgeHost.HorizontalAlignment(xaml::HorizontalAlignment::Center);
                     leftBadgeHost.Margin(xaml::Thickness{ 0.0, 0.0, 5.0, 0.0 });
+                    leftBadgeHost.Background(media::SolidColorBrush(winrt::Windows::UI::Colors::Transparent()));
                     leftBadgeHost.Visibility(xaml::Visibility::Collapsed);
 
                     controls::TextBlock badge;
@@ -1124,7 +1128,7 @@ void ClockVisualController::TryAttachElementOnUiThread(
                     badge.FontSize(badgeSize);
                     leftBadgeHost.Children().Append(badge);
 
-                    // カフェイン常時インジケーター（#FF8C00 の直径 5px 円形ドット＋視認性用の極細白枠）
+                    // カフェイン常時インジケーター（#FF8C00 の直径 5.5px 円形ドット＋視認性用の極細白枠）
                     shapes::Ellipse cafDot;
                     cafDot.Width(5.5);
                     cafDot.Height(5.5);
@@ -1135,6 +1139,18 @@ void ClockVisualController::TryAttachElementOnUiThread(
                     cafDot.VerticalAlignment(xaml::VerticalAlignment::Center);
                     cafDot.Visibility(xaml::Visibility::Collapsed);
                     leftBadgeHost.Children().Append(cafDot);
+
+                    // ウィンドウ最前面ピン留め常時インジケーター（#EB3364 の直径 5.5px ピンク系ドット＋極細白枠）
+                    shapes::Ellipse pinDot;
+                    pinDot.Width(5.5);
+                    pinDot.Height(5.5);
+                    pinDot.Fill(media::SolidColorBrush(winrt::Windows::UI::Color{ 255, 235, 51, 100 }));
+                    pinDot.Stroke(media::SolidColorBrush(winrt::Windows::UI::Color{ 220, 255, 255, 255 }));
+                    pinDot.StrokeThickness(0.8);
+                    pinDot.HorizontalAlignment(xaml::HorizontalAlignment::Center);
+                    pinDot.VerticalAlignment(xaml::VerticalAlignment::Center);
+                    pinDot.Visibility(xaml::Visibility::Collapsed);
+                    leftBadgeHost.Children().Append(pinDot);
 
                     // スポイト取得色プレビュードット
                     shapes::Ellipse eyeDot;
@@ -1151,6 +1167,7 @@ void ClockVisualController::TryAttachElementOnUiThread(
                     binding->leftBadgeHost = leftBadgeHost;
                     binding->timerBadgeBlock = badge;
                     binding->caffeineDot = cafDot;
+                    binding->pinDot = pinDot;
                     binding->pickedColorDot = eyeDot;
 
                     // 定型テキストスロット用の 2 段 XAML コンテナ（上段60%: モノクロアイコン / 下段40%: ドット）
@@ -1310,6 +1327,15 @@ void ClockVisualController::TryAttachElementOnUiThread(
             xaml::UIElement::RightTappedEvent(),
             winrt::box_value(binding->rightTappedHandler),
             true);
+
+        // Windows 11 標準の ContextRequested（システムメニュー要求）も抑止し、UClock メニューとの競合を防ぐ
+        binding->contextRequestedToken = clickTarget.ContextRequested(
+            [weakSelf](const xaml::UIElement&, const input::ContextRequestedEventArgs& args) {
+                auto self = weakSelf.lock();
+                if (self && !self->m_shuttingDown.load()) {
+                    args.Handled(true);
+                }
+            });
 
         // ホイールスクロール（上：タイマー調整／残り時間、下：時刻コピー）
         binding->pointerWheelHandler = input::PointerEventHandler(

@@ -191,6 +191,39 @@ void ClockVisualController::NotifyEyedropperResult(int resultMode, int slotIndex
     RefreshAllBindingsOnUiThread();
 }
 
+void ClockVisualController::RequestStartWindowPin() {
+    SyncHintTooltip(L"");
+    SendStartWindowPinToLoader();
+}
+
+void ClockVisualController::RequestUnpinWindow(uint64_t hwndValue) {
+    SyncHintTooltip(L"");
+    ipc::SendUnpinWindowCommand(hwndValue);
+}
+
+void ClockVisualController::NotifyWindowPinResult(int resultMode, const std::vector<PinnedWindowInfo>& pinnedWindows) {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_qa.pinnedWindows = pinnedWindows;
+        m_qa.pinnedWindowCount = static_cast<int>(pinnedWindows.size());
+        if (resultMode == 1 || resultMode == 2 || resultMode == 3 || resultMode == 4) {
+            m_qa.dialMode = DialMode::Origin;
+            m_qa.feedbackHasColorDot = false;
+            if (resultMode == 1) {
+                m_qa.feedbackText = L"ピン留め ON";
+            } else if (resultMode == 2) {
+                m_qa.feedbackText = L"ピン留め OFF";
+            } else if (resultMode == 4) {
+                m_qa.feedbackText = L"ピン留め上限です";
+            } else {
+                m_qa.feedbackText = L"権限不足で変更不可";
+            }
+            m_qa.feedbackUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        }
+    }
+    RefreshAllBindingsOnUiThread();
+}
+
 void ClockVisualController::RequestConfirmOrCancelTimer(const UClockConfig& cfg) {
     int remainSec = 0;
     bool running = false;
@@ -247,6 +280,7 @@ void ClockVisualController::HandleWheelInput(int delta, const UClockConfig& cfg)
     bool newCaffeineState = false;
     bool startEyedropperNow = false;
     int startEyedropperDir = 0;
+    bool startWindowPinNow = false;
 
     auto tryTriggerCharge = [&](ChargeKind kind) {
         m_qa.chargeDelta = threshold;
@@ -269,12 +303,16 @@ void ClockVisualController::HandleWheelInput(int delta, const UClockConfig& cfg)
             }
             caffeineStateChanged = true;
             newCaffeineState = m_qa.caffeineEnabled;
+        } else if (kind == ChargeKind::WindowPin) {
+            startWindowPinNow = true;
         }
     };
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_qa.pointerOverClock = true;
+        m_qa.pendingSingleClick = false;
+        m_qa.pendingSingleClickTick = 0;
         m_qa.timerFinishedBlink = false;
         m_qa.feedbackText.clear();
         m_qa.feedbackHasColorDot = false;
@@ -307,13 +345,18 @@ void ClockVisualController::HandleWheelInput(int delta, const UClockConfig& cfg)
 
             if (!blockedAtOrigin) {
                 const WheelActionKind target = (dir > 0) ? upAct : downAct;
-                if (target == WheelActionKind::Shortcut || target == WheelActionKind::Caffeine) {
+                if (target == WheelActionKind::Shortcut ||
+                    target == WheelActionKind::Caffeine ||
+                    target == WheelActionKind::WindowPin) {
                     // チャージ式は細かい delta（高精度タッチパッド含む）をそのまま累積する
                     m_qa.wheelDeltaAccum = 0;
                     if (!m_qa.chargeBurstActive && !chargeDirLocked) {
-                        const ChargeKind kind = (target == WheelActionKind::Caffeine)
-                            ? ChargeKind::Caffeine
-                            : ChargeKind::Shortcut;
+                        ChargeKind kind = ChargeKind::Shortcut;
+                        if (target == WheelActionKind::Caffeine) {
+                            kind = ChargeKind::Caffeine;
+                        } else if (target == WheelActionKind::WindowPin) {
+                            kind = ChargeKind::WindowPin;
+                        }
                         m_qa.dialDirection = dir;
                         m_qa.dialMode = DialMode::ChargeAction;
                         m_qa.activeChargeKind = kind;
@@ -450,6 +493,9 @@ void ClockVisualController::HandleWheelInput(int delta, const UClockConfig& cfg)
     if (caffeineStateChanged) {
         SendCaffeineStateToLoader(newCaffeineState);
     }
+    if (startWindowPinNow) {
+        SendStartWindowPinToLoader();
+    }
     RefreshAllBindingsOnUiThread();
 }
 
@@ -460,7 +506,7 @@ void ClockVisualController::HandlePointerEntered() {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_qa.pointerOverClock = true;
         m_qa.hoverStartTime = std::chrono::steady_clock::now();
-        shouldWakeTick = m_qa.caffeineEnabled;
+        shouldWakeTick = (m_qa.caffeineEnabled || m_qa.pinnedWindowCount > 0);
         if (!m_bindings.empty() && m_bindings.front() && m_bindings.front()->fixedSlotWidth > 20.0) {
             slotW = m_bindings.front()->fixedSlotWidth;
         }
@@ -475,10 +521,16 @@ void ClockVisualController::HandlePointerEntered() {
 
 void ClockVisualController::HandlePointerExited() {
     bool changed = false;
+    bool firePendingSingleClick = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_qa.pointerOverClock = false;
         m_qa.hoverStartTime = {};
+        if (m_qa.pendingSingleClick) {
+            m_qa.pendingSingleClick = false;
+            m_qa.pendingSingleClickTick = 0;
+            firePendingSingleClick = true;
+        }
         // カーソル離脱でチャージ発火ロックを解除し、通常時計へ自動復帰
         // ※ スポイトオーバーレイ稼働中はパレット表示を維持するため Origin へ戻さない
         m_qa.chargeLockedUntilExit = false;
@@ -490,13 +542,18 @@ void ClockVisualController::HandlePointerExited() {
         m_qa.pendingTouchpadDelta = 0;
         m_qa.originStopBlockedDir = 0;
         m_qa.originStopUntil = {};
-        if (!m_qa.eyedropperOverlayActive && (m_qa.dialMode != DialMode::Origin || m_qa.caffeineEnabled)) {
+        if (!m_qa.eyedropperOverlayActive &&
+            (m_qa.dialMode != DialMode::Origin || m_qa.caffeineEnabled || m_qa.pinnedWindowCount > 0)) {
             m_qa.dialMode = DialMode::Origin;
             m_qa.dialMinutes = 0;
             m_qa.lastInspectClickTick = 0;
             m_qa.snippetCopiedHintUntil = {};
             changed = true;
         }
+    }
+    if (firePendingSingleClick) {
+        StopDeferredSingleClickTimerOnUiThread();
+        SendExecuteShortcutToLoader(L"Win+N");
     }
     SendClockHoverStateToLoader(false);
     if (changed) {
@@ -614,6 +671,73 @@ bool ClockVisualController::TryHandleUiThreadMouseWheel(int delta) {
     return true;
 }
 
+void ClockVisualController::StartDeferredSingleClickTimerOnUiThread() {
+    std::shared_ptr<ClockBinding> targetBinding;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_bindings.empty()) {
+            targetBinding = m_bindings.front();
+        }
+    }
+    if (!targetBinding) return;
+
+    try {
+        if (targetBinding->singleClickDelayTimer) {
+            targetBinding->singleClickDelayTimer.Stop();
+            targetBinding->singleClickDelayTimer = nullptr;
+        }
+        xaml::DispatcherTimer dt;
+        dt.Interval(std::chrono::milliseconds(220));
+        auto weakSelf = weak_from_this();
+        std::weak_ptr<ClockBinding> weakBinding = targetBinding;
+        dt.Tick([weakSelf, weakBinding](const auto&, const auto&) {
+            if (auto b = weakBinding.lock()) {
+                if (b->singleClickDelayTimer) {
+                    b->singleClickDelayTimer.Stop();
+                    b->singleClickDelayTimer = nullptr;
+                }
+            }
+            auto self = weakSelf.lock();
+            if (!self || self->m_shuttingDown.load()) return;
+
+            bool shouldFireSingle = false;
+            {
+                std::lock_guard<std::mutex> lock(self->m_mutex);
+                if (self->m_qa.pendingSingleClick) {
+                    self->m_qa.pendingSingleClick = false;
+                    self->m_qa.pendingSingleClickTick = 0;
+                    shouldFireSingle = (self->m_qa.dialMode == DialMode::Origin);
+                }
+            }
+            if (shouldFireSingle) {
+                // 220ms 以内に 2 回目のクリックが来なかったため通常の通知センター開閉を実行
+                SendExecuteShortcutToLoader(L"Win+N");
+            }
+        });
+        targetBinding->singleClickDelayTimer = dt;
+        dt.Start();
+    } catch (...) {
+    }
+}
+
+void ClockVisualController::StopDeferredSingleClickTimerOnUiThread() {
+    std::vector<std::shared_ptr<ClockBinding>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        snapshot = m_bindings;
+    }
+    for (const auto& b : snapshot) {
+        if (!b) continue;
+        try {
+            if (b->singleClickDelayTimer) {
+                b->singleClickDelayTimer.Stop();
+                b->singleClickDelayTimer = nullptr;
+            }
+        } catch (...) {
+        }
+    }
+}
+
 bool ClockVisualController::TryConsumeLeftMouseDown() {
     UClockConfig cfg;
     DialMode mode = DialMode::Origin;
@@ -621,6 +745,8 @@ bool ClockVisualController::TryConsumeLeftMouseDown() {
     int snippetIdxToCopy = 0;
     bool wasBlinking = false;
     bool inspectDoubleClicked = false;
+    bool originDoubleClicked = false;
+    bool scheduleDeferredSingle = false;
     coreui::CoreDispatcher disp{ nullptr };
 
     {
@@ -632,11 +758,31 @@ bool ClockVisualController::TryConsumeLeftMouseDown() {
 
         if (m_qa.timerFinishedBlink && m_qa.pointerOverClock) {
             m_qa.timerFinishedBlink = false;
+            m_qa.pendingSingleClick = false;
+            m_qa.pendingSingleClickTick = 0;
             m_qa.suppressNextLeftUp = true;
             wasBlinking = true;
         } else {
             mode = m_qa.dialMode;
-            if (mode == DialMode::SelectTimer) {
+            if (mode == DialMode::Origin) {
+                // 「ダブルクリック時の操作を優先させる」ON 時は 1 回目の左クリックを 220ms 保留して通知センター起動を緩和
+                if (cfg.doubleClickSuppressNotification &&
+                    _wcsicmp(cfg.doubleClickAction.c_str(), L"None") != 0 &&
+                    m_qa.pointerOverClock) {
+                    const ULONGLONG nowTick = GetTickCount64();
+                    if (m_qa.pendingSingleClick && (nowTick - m_qa.pendingSingleClickTick) <= 220) {
+                        m_qa.pendingSingleClick = false;
+                        m_qa.pendingSingleClickTick = 0;
+                        m_qa.suppressNextLeftUp = true;
+                        originDoubleClicked = true;
+                    } else {
+                        m_qa.pendingSingleClick = true;
+                        m_qa.pendingSingleClickTick = nowTick;
+                        m_qa.suppressNextLeftUp = true;
+                        scheduleDeferredSingle = true;
+                    }
+                }
+            } else if (mode == DialMode::SelectTimer) {
                 minutesToStart = m_qa.dialMinutes;
                 m_qa.suppressNextLeftUp = true;
             } else if (mode == DialMode::SelectSnippet) {
@@ -665,18 +811,29 @@ bool ClockVisualController::TryConsumeLeftMouseDown() {
         }
     }
 
-    if (!wasBlinking && mode == DialMode::Origin) {
+    if (!wasBlinking && mode == DialMode::Origin && !originDoubleClicked && !scheduleDeferredSingle) {
         return false;
     }
 
     // フック内から直接重い処理を行わず、同じ UI スレッドへ非同期ディスパッチして即座にクリックを遮断
     auto weakSelf = weak_from_this();
-    auto executeAction = [weakSelf, cfg, mode, minutesToStart, snippetIdxToCopy, wasBlinking, inspectDoubleClicked]() {
+    auto executeAction = [weakSelf, cfg, mode, minutesToStart, snippetIdxToCopy, wasBlinking,
+                          inspectDoubleClicked, originDoubleClicked, scheduleDeferredSingle]() {
         auto self = weakSelf.lock();
         if (!self || self->m_shuttingDown.load()) return;
 
         if (wasBlinking) {
+            self->StopDeferredSingleClickTimerOnUiThread();
             self->RefreshAllBindingsOnUiThread();
+            return;
+        }
+        if (originDoubleClicked) {
+            self->StopDeferredSingleClickTimerOnUiThread();
+            self->HandleDoubleTapped(cfg);
+            return;
+        }
+        if (scheduleDeferredSingle) {
+            self->StartDeferredSingleClickTimerOnUiThread();
             return;
         }
         if (mode == DialMode::SelectTimer && minutesToStart > 0) {
@@ -734,7 +891,15 @@ void ClockVisualController::HandleDoubleTapped(const UClockConfig& cfg) {
         return;
     }
 
-    if (_wcsicmp(cfg.doubleClickAction.c_str(), L"CopySnippet") == 0) {
+    if (_wcsicmp(cfg.doubleClickAction.c_str(), L"OpenSettings") == 0) {
+        HANDLE hOpenSettings = OpenEventW(EVENT_MODIFY_STATE, FALSE, ipc::kOpenSettingsEventName);
+        if (hOpenSettings) {
+            SetEvent(hOpenSettings);
+            CloseHandle(hOpenSettings);
+        } else {
+            ShellExecuteW(nullptr, L"open", m_iniPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    } else if (_wcsicmp(cfg.doubleClickAction.c_str(), L"CopySnippet") == 0) {
         PerformCopySnippet(cfg, 0, true);
     } else if (_wcsicmp(cfg.doubleClickAction.c_str(), L"StartTimer") == 0) {
         StartPomodoroTimer(cfg.timerMinutes);
@@ -752,6 +917,8 @@ void ClockVisualController::HandleDoubleTapped(const UClockConfig& cfg) {
             }
         }
         RequestStartEyedropper(slotIdx, true, 0);
+    } else if (_wcsicmp(cfg.doubleClickAction.c_str(), L"StartWindowPin") == 0) {
+        RequestStartWindowPin();
     }
 }
 

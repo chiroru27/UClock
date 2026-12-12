@@ -10,7 +10,7 @@ namespace uclock::loader {
 class QuickActionWindow {
 public:
     // 設定ウィンドウを開く（既に開いていれば前面化して指定タブへ移動）
-    // initialTab: 0=時計の書式, 1=全般, 2=タイマー, 3=定型テキスト, 4=ショートカット, 5=カフェイン, 6=スポイト, 7=UClock について
+    // initialTab: 0=時計の書式, 1=全般, 2=タイマー, 3=定型テキスト, 4=ショートカット, 5=カフェイン, 6=スポイト, 7=ピン留め, 8=UClock について
     static void OpenOrActivate(
         HINSTANCE hInstance,
         const std::wstring& iniPath,
