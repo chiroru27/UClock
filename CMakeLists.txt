@@ -120,6 +120,8 @@ add_executable(UClock WIN32
     src/loader/ElementSearchTool.cpp
     src/loader/ScreenPickHelper.h
     src/loader/ScreenPickHelper.cpp
+    src/loader/UpdateChecker.h
+    src/loader/UpdateChecker.cpp
     src/loader/TouchpadWatcher.h
     src/loader/TouchpadWatcher.cpp
     src/loader/ResourceIds.h
@@ -141,4 +143,5 @@ target_link_libraries(UClock PRIVATE
     psapi
     hid
     msimg32
+    winhttp
 )

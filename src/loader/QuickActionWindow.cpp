@@ -2,15 +2,19 @@
 #include "loader/ChargeCalibratorDialog.h"
 #include "loader/ResourceIds.h"
 #include "loader/ShortcutExecutor.h"
+#include "loader/UpdateChecker.h"
 #include "common/ClockFormatter.h"
 #include "common/Config.h"
 #include "common/Logger.h"
+#include "common/StartupManager.h"
 
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -19,6 +23,8 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace uclock::loader {
@@ -31,10 +37,26 @@ constexpr wchar_t kPaneFadeOverlayWndClass[] = L"UClock_QuickActionPaneFade_v1";
 constexpr UINT_PTR kSnippetPreviewTimerId = 1;
 constexpr UINT kSnippetPreviewTimerMs = 500;
 constexpr UINT_PTR kPaletteCopyFeedbackTimerId = 2;
+constexpr UINT_PTR kAboutEasterTimerId = 10;
+constexpr UINT kAboutEasterHoldMs = 5000;
+constexpr double kAboutEasterAnimMs = 300.0;
 constexpr UINT kMsgReloadPalette = WM_APP + 20;
 constexpr UINT kMsgNavSelectionChanged = WM_APP + 21;
 constexpr UINT kMsgPaneFinishTransition = WM_APP + 22;
-constexpr int kTabCount = 6;
+constexpr UINT kMsgSwitchTab = WM_APP + 23;
+constexpr UINT kMsgUpdateCheckDone = WM_APP + 24;
+constexpr UINT kMsgDownloadProgress = WM_APP + 25;
+constexpr UINT kMsgDownloadDone = WM_APP + 26;
+constexpr int kTabCount = 8;
+
+constexpr int kTabClockFormat = 0;
+constexpr int kTabGeneral = 1;
+constexpr int kTabTimer = 2;
+constexpr int kTabSnippet = 3;
+constexpr int kTabShortcut = 4;
+constexpr int kTabCaffeine = 5;
+constexpr int kTabEyedropper = 6;
+constexpr int kTabAbout = 7;
 
 // マイクロ秒精度で現在の経過ミリ秒を取得する（周波数は初回のみ取得して再利用）
 double NowMs() {
@@ -61,12 +83,65 @@ struct NavItem {
 };
 
 constexpr NavItem kNavItems[kTabCount] = {
+    { L"\uE823", L"時計の書式" },
     { L"\uE713", L"全般" },
     { L"\uE916", L"タイマー" },
     { L"\uE8C8", L"定型テキスト" },
     { L"\uE945", L"ショートカット" },
     { L"\uEC32", L"カフェイン" },
     { L"\uEF3C", L"スポイト" },
+    { L"\uE946", L"UClock について" },
+};
+
+// タブ 0: 時計の書式
+constexpr int kIdClockPreviewText = 2901;
+constexpr int kIdClockPresetCombo = 2902;
+constexpr int kIdClockPatternEdit = 2903;
+constexpr int kIdClockLocaleCombo = 2904;
+constexpr int kIdClockIntervalEdit = 2905;
+constexpr int kIdFontFamilyCombo = 2906;
+constexpr int kIdClockFontSizeEdit = 2907;
+constexpr int kIdClockLineHeightEdit = 2908;
+constexpr int kIdClockFontWeightCombo = 2909;
+constexpr int kIdClockMarginLeftEdit = 2910;
+constexpr int kIdClockMarginTopEdit = 2911;
+constexpr int kIdClockMarginRightEdit = 2912;
+constexpr int kIdClockMarginBottomEdit = 2913;
+constexpr int kIdClockRelaxClipCheck = 2914;
+constexpr int kIdClockStartupCheck = 2915;
+
+// タブ 7: UClock について
+constexpr int kIdAboutIconBox = 3580;
+constexpr int kIdAboutTitleLabel = 3581;
+constexpr int kIdAboutCheckUpdateBtn = 3582;
+constexpr int kIdAboutDownloadBtn = 3583;
+constexpr int kIdAboutOpenReleaseBtn = 3584;
+constexpr int kIdAboutStatusText = 3585;
+constexpr int kIdAboutOpenGitHubBtn = 3586;
+constexpr int kIdAboutOpenIniBtn = 3587;
+
+struct ClockPresetItem {
+    const wchar_t* label;
+    const wchar_t* pattern;
+    const wchar_t* locale;
+};
+
+constexpr ClockPresetItem kClockPresets[] = {
+    { L"（プリセットを選択して反映）", L"", L"" },
+    { L"標準 2行・秒付き  (2026/12/07(月) / 19:57:14)", L"yyyy/mm/dd(ddd)\\nHH:nn:ss", L"ja" },
+    { L"コンパクト 2行・秒付き  (12/07(月) / 19:57:14)", L"mm/dd(ddd)\\nHH:nn:ss", L"ja" },
+    { L"標準 2行・秒なし  (2026/12/07(月) / 19:57)", L"yyyy/mm/dd(ddd)\\nHH:nn", L"ja" },
+    { L"1行表示・秒付き  (2026/12/07(月) 19:57:14)", L"yyyy/mm/dd(ddd) HH:nn:ss", L"ja" },
+    { L"12時間表記  (12/7(月) / 午後 7:57:14)", L"m/d(ddd)\\ntt h:nn:ss", L"ja" },
+    { L"英語表記 2行  (Dec 7 (Mon) / 19:57:14)", L"mmm d (ddd)\\nHH:nn:ss", L"en" },
+};
+
+constexpr const wchar_t* kClockFontWeights[] = {
+    L"Light",
+    L"Normal",
+    L"Medium",
+    L"SemiBold",
+    L"Bold",
 };
 
 // タブ 0: 全般
@@ -320,6 +395,127 @@ int FindIconPresetIndex(const std::wstring& glyph) {
     return 0;
 }
 
+std::wstring FormatDoubleForEdit(double value, bool alwaysDecimal) {
+    wchar_t buf[64]{};
+    swprintf_s(buf, L"%.2f", value);
+    std::wstring s(buf);
+    while (!s.empty() && s.back() == L'0') {
+        s.pop_back();
+    }
+    if (!s.empty() && s.back() == L'.') {
+        if (alwaysDecimal) {
+            s.push_back(L'0');
+        } else {
+            s.pop_back();
+        }
+    }
+    return s.empty() ? L"0" : s;
+}
+
+bool ParseDoubleOrFallback(const std::wstring& text, double fallback, double& outValue) {
+    const std::wstring trimmed = Trim(text);
+    if (trimmed.empty()) {
+        outValue = fallback;
+        return true;
+    }
+    try {
+        size_t pos = 0;
+        const double val = std::stod(trimmed, &pos);
+        if (pos != trimmed.size()) {
+            return false;
+        }
+        outValue = val;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ParseIntOrFallback(const std::wstring& text, int fallback, int& outValue) {
+    const std::wstring trimmed = Trim(text);
+    if (trimmed.empty()) {
+        outValue = fallback;
+        return true;
+    }
+    try {
+        size_t pos = 0;
+        const int val = std::stoi(trimmed, &pos);
+        if (pos != trimmed.size()) {
+            return false;
+        }
+        outValue = val;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+int ParseWeightToGdi(const std::wstring& name) {
+    if (_wcsicmp(name.c_str(), L"Bold") == 0) return FW_BOLD;
+    if (_wcsicmp(name.c_str(), L"SemiBold") == 0) return FW_SEMIBOLD;
+    if (_wcsicmp(name.c_str(), L"Medium") == 0) return FW_MEDIUM;
+    if (_wcsicmp(name.c_str(), L"Light") == 0) return FW_LIGHT;
+    return FW_NORMAL;
+}
+
+std::wstring ToLowerStr(std::wstring s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](wchar_t ch) {
+        return static_cast<wchar_t>(std::towlower(ch));
+    });
+    return s;
+}
+
+struct FontEntry {
+    std::wstring name;   // 空文字列は「標準フォントを維持」を表す
+    bool isSymbol = false;
+};
+
+struct FontEnumContext {
+    std::vector<FontEntry> entries;
+    std::unordered_set<std::wstring> seenLower;
+};
+
+int CALLBACK EnumFontFamiliesProc(
+    const LOGFONTW* lpelfe,
+    const TEXTMETRICW* /*lpntme*/,
+    DWORD /*fontType*/,
+    LPARAM lParam) {
+    auto* ctx = reinterpret_cast<FontEnumContext*>(lParam);
+    if (!ctx || !lpelfe) return 1;
+
+    const std::wstring name(lpelfe->lfFaceName);
+    if (name.empty() || name[0] == L'@') {
+        return 1;
+    }
+
+    const std::wstring lower = ToLowerStr(name);
+    if (ctx->seenLower.insert(lower).second) {
+        FontEntry entry;
+        entry.name = name;
+        entry.isSymbol = (lpelfe->lfCharSet == SYMBOL_CHARSET);
+        ctx->entries.push_back(std::move(entry));
+    }
+    return 1;
+}
+
+std::vector<FontEntry> CollectInstalledFonts(HWND hwnd) {
+    FontEnumContext ctx;
+    HDC hdc = GetDC(hwnd);
+    if (hdc) {
+        LOGFONTW lf{};
+        lf.lfCharSet = DEFAULT_CHARSET;
+        EnumFontFamiliesExW(hdc, &lf, EnumFontFamiliesProc, reinterpret_cast<LPARAM>(&ctx), 0);
+        ReleaseDC(hwnd, hdc);
+    }
+
+    std::sort(ctx.entries.begin(), ctx.entries.end(), [](const FontEntry& a, const FontEntry& b) {
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+
+    ctx.entries.insert(ctx.entries.begin(), FontEntry{ L"", false });
+    return ctx.entries;
+}
+
 HWND CreateChild(
     HWND parent,
     HINSTANCE hInst,
@@ -366,6 +562,12 @@ struct NavSidebarState {
     double targetBottom = 0.0;
     double animStartMs = 0.0;
     double animDurationMs = 360.0;
+    bool easterTriggered = false;
+    bool easterAnimating = false;
+    double easterAnimStartMs = 0.0;
+    double easterStartProgress = 0.0;
+    double easterTargetProgress = 0.0;
+    double easterProgress = 0.0;
     HBITMAP backBmp = nullptr;
     int backW = 0;
     int backH = 0;
@@ -400,7 +602,7 @@ struct QuickActionState {
     NavSidebarState nav;
 
     bool IsAnimating() const {
-        return nav.animating || paneFading;
+        return nav.animating || nav.easterAnimating || paneFading;
     }
 
     int activeTab = 0;
@@ -431,7 +633,35 @@ struct QuickActionState {
         RGB(96, 205, 255), RGB(108, 203, 95), RGB(252, 225, 0), RGB(255, 153, 164),
     };
 
+    // 時計の書式タブ状態
+    HFONT clockPreviewFont = nullptr;
+    std::wstring clockPreviewText;
+    std::vector<FontEntry> fontEntries;
+    std::unordered_map<std::wstring, HFONT> comboFontCache;
+
+    // UClock についてタブ・アップデート確認状態
+    HFONT aboutTitleFont = nullptr;
+    HFONT aboutLinkFont = nullptr;
+    HICON aboutBigIcon = nullptr;
+    UpdateCheckResult latestUpdateResult;
+    std::atomic<bool> updateTaskRunning{ false };
+    std::atomic<bool> updateCancelFlag{ false };
+    std::mutex updateMutex;
+    std::thread updateWorkerThread;
+    std::wstring downloadProgressText;
+    std::wstring downloadDestPath;
+    std::wstring downloadErrorText;
+    bool downloadSucceeded = false;
+
     bool suppressChangeEvents = false;
+
+    void StopUpdateWorker() {
+        updateCancelFlag.store(true);
+        if (updateWorkerThread.joinable()) {
+            updateWorkerThread.join();
+        }
+        updateTaskRunning.store(false);
+    }
 
     int Scale(int px) const {
         return MulDiv(px, static_cast<int>(dpi) * 115, 96 * 100);
@@ -448,6 +678,15 @@ struct QuickActionState {
     }
 
     ~QuickActionState() {
+        StopUpdateWorker();
+        for (auto& kv : comboFontCache) {
+            if (kv.second) DeleteObject(kv.second);
+        }
+        comboFontCache.clear();
+        if (clockPreviewFont) DeleteObject(clockPreviewFont);
+        if (aboutTitleFont) DeleteObject(aboutTitleFont);
+        if (aboutLinkFont) DeleteObject(aboutLinkFont);
+        if (aboutBigIcon) DestroyIcon(aboutBigIcon);
         if (ownsUiFonts) {
             if (uiFont) DeleteObject(uiFont);
             if (helpFont) DeleteObject(helpFont);
@@ -461,12 +700,72 @@ struct QuickActionState {
     }
 };
 
+// 左サイドバー各項目の Y 座標（0-1 間に区切り線、UClock については下端へ下揃え配置）
+int GetNavItemTopY(const QuickActionState& state, int idx) {
+    const int itemH = state.Scale(36);
+    const int sepH = state.Scale(11);
+    if (idx == kTabAbout) {
+        const int navH = state.contentPaneRect.bottom - state.contentPaneRect.top;
+        const int fallbackY = idx * itemH + sepH * 2;
+        return (navH > itemH) ? std::max(fallbackY, navH - itemH) : fallbackY;
+    }
+    int y = idx * itemH;
+    if (idx >= kTabGeneral) y += sepH;
+    return y;
+}
+
+int HitTestNavItem(const QuickActionState& state, int ptY) {
+    const int itemH = state.Scale(36);
+    for (int i = 0; i < kTabCount; ++i) {
+        const int top = GetNavItemTopY(state, i);
+        if (ptY >= top && ptY < top + itemH) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+COLORREF LerpColor(COLORREF a, COLORREF b, double t) {
+    const double k = std::clamp(t, 0.0, 1.0);
+    const int r = static_cast<int>(std::round(static_cast<double>(GetRValue(a)) + (static_cast<double>(GetRValue(b)) - static_cast<double>(GetRValue(a))) * k));
+    const int g = static_cast<int>(std::round(static_cast<double>(GetGValue(a)) + (static_cast<double>(GetGValue(b)) - static_cast<double>(GetGValue(a))) * k));
+    const int bl = static_cast<int>(std::round(static_cast<double>(GetBValue(a)) + (static_cast<double>(GetBValue(b)) - static_cast<double>(GetBValue(a))) * k));
+    return RGB(std::clamp(r, 0, 255), std::clamp(g, 0, 255), std::clamp(bl, 0, 255));
+}
+
+void ResetAboutEasterEgg(HWND navHwnd, QuickActionState& state, bool animateOut = false) {
+    if (navHwnd) {
+        KillTimer(navHwnd, kAboutEasterTimerId);
+    }
+    state.nav.easterTriggered = false;
+    if (animateOut && state.nav.easterProgress > 0.001) {
+        // ホバー解除時は現在位置から 0.0 へ向かって滑らかに逆アニメーションで戻す
+        state.nav.easterStartProgress = state.nav.easterProgress;
+        state.nav.easterTargetProgress = 0.0;
+        state.nav.easterAnimStartMs = NowMs();
+        state.nav.easterAnimating = true;
+    } else {
+        state.nav.easterAnimating = false;
+        state.nav.easterStartProgress = 0.0;
+        state.nav.easterTargetProgress = 0.0;
+        state.nav.easterProgress = 0.0;
+    }
+}
+
 void NavSidebarSetSelection(HWND navHwnd, QuickActionState& state, int newIdx, bool animate) {
     newIdx = std::clamp(newIdx, 0, kTabCount - 1);
     const int itemH = state.Scale(36);
     const int barInset = state.Scale(10);
-    const double newTop = static_cast<double>(newIdx * itemH + barInset);
-    const double newBottom = static_cast<double>((newIdx + 1) * itemH - barInset);
+    const int itemTop = GetNavItemTopY(state, newIdx);
+    const double newTop = static_cast<double>(itemTop + barInset);
+    const double newBottom = static_cast<double>(itemTop + itemH - barInset);
+
+    if (newIdx != kTabAbout) {
+        ResetAboutEasterEgg(navHwnd, state);
+    } else if (navHwnd && state.nav.hoverIdx == kTabAbout && !state.nav.easterTriggered) {
+        // クリック直後からそのまま 5 秒ホバーされた場合も発動するようタイマーを開始
+        SetTimer(navHwnd, kAboutEasterTimerId, kAboutEasterHoldMs, nullptr);
+    }
 
     if (!state.nav.indicatorInitialized || !animate || newIdx == state.nav.selectedIdx) {
         state.nav.selectedIdx = newIdx;
@@ -495,61 +794,78 @@ void NavSidebarSetSelection(HWND navHwnd, QuickActionState& state, int newIdx, b
 }
 
 void StepNavSidebarAnimation(HWND navHwnd, QuickActionState& state, double nowMs) {
-    if (!state.nav.animating) {
-        return;
-    }
+    bool needsRedraw = false;
 
-    const double durationMs = std::max(1.0, state.nav.animDurationMs);
-    const double elapsed = nowMs - state.nav.animStartMs;
-    const double t = std::clamp(elapsed / durationMs, 0.0, 1.0);
-    if (t >= 1.0) {
-        state.nav.curTop = state.nav.targetTop;
-        state.nav.curBottom = state.nav.targetBottom;
-        state.nav.animating = false;
-    } else {
-        constexpr double kHoldMs = 55.0;
-        if (elapsed <= kHoldMs) {
-            // 動き出し前に一瞬グッと溜める
-            state.nav.curTop = state.nav.startTop;
-            state.nav.curBottom = state.nav.startBottom;
+    if (state.nav.animating) {
+        const double durationMs = std::max(1.0, state.nav.animDurationMs);
+        const double elapsed = nowMs - state.nav.animStartMs;
+        const double t = std::clamp(elapsed / durationMs, 0.0, 1.0);
+        if (t >= 1.0) {
+            state.nav.curTop = state.nav.targetTop;
+            state.nav.curBottom = state.nav.targetBottom;
+            state.nav.animating = false;
         } else {
-            const double moveDuration = std::max(1.0, durationMs - kHoldMs);
-            const double moveT = std::clamp((elapsed - kHoldMs) / moveDuration, 0.0, 1.0);
+            constexpr double kHoldMs = 55.0;
+            if (elapsed <= kHoldMs) {
+                // 動き出し前に一瞬グッと溜める
+                state.nav.curTop = state.nav.startTop;
+                state.nav.curBottom = state.nav.startBottom;
+            } else {
+                const double moveDuration = std::max(1.0, durationMs - kHoldMs);
+                const double moveT = std::clamp((elapsed - kHoldMs) / moveDuration, 0.0, 1.0);
 
-            // cubic-bezier(0.72, 0.0, 0.15, 1.0): 溜めから滑らかに加速して着地
-            auto evalCubicBezier = [](double targetX, double x1, double x2) {
-                double lo = 0.0;
-                double hi = 1.0;
-                double u = targetX;
-                for (int iter = 0; iter < 14; ++iter) {
+                // cubic-bezier(0.72, 0.0, 0.15, 1.0): 溜めから滑らかに加速して着地
+                auto evalCubicBezier = [](double targetX, double x1, double x2) {
+                    double lo = 0.0;
+                    double hi = 1.0;
+                    double u = targetX;
+                    for (int iter = 0; iter < 14; ++iter) {
+                        u = 0.5 * (lo + hi);
+                        const double inv = 1.0 - u;
+                        const double bx = 3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u;
+                        if (bx < targetX) {
+                            lo = u;
+                        } else {
+                            hi = u;
+                        }
+                    }
                     u = 0.5 * (lo + hi);
                     const double inv = 1.0 - u;
-                    const double bx = 3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u;
-                    if (bx < targetX) {
-                        lo = u;
-                    } else {
-                        hi = u;
-                    }
-                }
-                u = 0.5 * (lo + hi);
-                const double inv = 1.0 - u;
-                return 3.0 * inv * u * u + u * u * u;
-            };
+                    return 3.0 * inv * u * u + u * u * u;
+                };
 
-            constexpr double kPi = 3.14159265358979323846;
-            const double progress = evalCubicBezier(moveT, 0.72, 0.15);
-            const double startCenter = (state.nav.startTop + state.nav.startBottom) * 0.5;
-            const double targetCenter = (state.nav.targetTop + state.nav.targetBottom) * 0.5;
-            const double curCenter = startCenter + (targetCenter - startCenter) * progress;
-            const double restH = std::max(4.0, state.nav.targetBottom - state.nav.targetTop);
-            const double curH = restH * (1.0 + 0.15 * std::sin(kPi * progress));
-            const double halfH = curH * 0.5;
-            state.nav.curTop = curCenter - halfH;
-            state.nav.curBottom = curCenter + halfH;
+                constexpr double kPi = 3.14159265358979323846;
+                const double progress = evalCubicBezier(moveT, 0.72, 0.15);
+                const double startCenter = (state.nav.startTop + state.nav.startBottom) * 0.5;
+                const double targetCenter = (state.nav.targetTop + state.nav.targetBottom) * 0.5;
+                const double curCenter = startCenter + (targetCenter - startCenter) * progress;
+                const double restH = std::max(4.0, state.nav.targetBottom - state.nav.targetTop);
+                const double curH = restH * (1.0 + 0.15 * std::sin(kPi * progress));
+                const double halfH = curH * 0.5;
+                state.nav.curTop = curCenter - halfH;
+                state.nav.curBottom = curCenter + halfH;
+            }
         }
+        needsRedraw = true;
     }
 
-    if (navHwnd) {
+    if (state.nav.easterAnimating) {
+        const double elapsed = nowMs - state.nav.easterAnimStartMs;
+        const double t = std::clamp(elapsed / kAboutEasterAnimMs, 0.0, 1.0);
+        const double inv = 1.0 - t;
+        const double inv2 = inv * inv;
+        const double eased = 1.0 - inv2 * inv2;
+        state.nav.easterProgress =
+            state.nav.easterStartProgress +
+            (state.nav.easterTargetProgress - state.nav.easterStartProgress) * eased;
+        if (t >= 1.0) {
+            state.nav.easterProgress = state.nav.easterTargetProgress;
+            state.nav.easterAnimating = false;
+        }
+        needsRedraw = true;
+    }
+
+    if (needsRedraw && navHwnd) {
         InvalidateRect(navHwnd, nullptr, FALSE);
     }
 }
@@ -582,11 +898,16 @@ LRESULT CALLBACK NavSidebarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 state->nav.trackingMouse = true;
             }
             const int ptY = static_cast<int>(static_cast<short>(HIWORD(lParam)));
-            const int itemH = state->Scale(36);
-            const int hitIdx = (ptY >= 0 && itemH > 0) ? (ptY / itemH) : -1;
-            const int clampedHit = (hitIdx >= 0 && hitIdx < kTabCount) ? hitIdx : -1;
+            const int clampedHit = HitTestNavItem(*state, ptY);
             if (clampedHit != state->nav.hoverIdx) {
                 state->nav.hoverIdx = clampedHit;
+                if (state->nav.selectedIdx == kTabAbout && clampedHit == kTabAbout) {
+                    if (!state->nav.easterTriggered) {
+                        SetTimer(hwnd, kAboutEasterTimerId, kAboutEasterHoldMs, nullptr);
+                    }
+                } else {
+                    ResetAboutEasterEgg(hwnd, *state, state->nav.selectedIdx == kTabAbout);
+                }
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
         }
@@ -595,19 +916,35 @@ LRESULT CALLBACK NavSidebarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     case WM_MOUSELEAVE:
         if (state) {
             state->nav.trackingMouse = false;
-            if (state->nav.hoverIdx != -1) {
+            const bool hadEaster = state->nav.easterTriggered || state->nav.easterAnimating || state->nav.easterProgress > 0.001;
+            ResetAboutEasterEgg(hwnd, *state, state->nav.selectedIdx == kTabAbout);
+            if (state->nav.hoverIdx != -1 || hadEaster) {
                 state->nav.hoverIdx = -1;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
         }
         return 0;
 
+    case WM_TIMER:
+        if (state && wParam == kAboutEasterTimerId) {
+            KillTimer(hwnd, kAboutEasterTimerId);
+            if (state->nav.selectedIdx == kTabAbout && state->nav.hoverIdx == kTabAbout) {
+                state->nav.easterTriggered = true;
+                state->nav.easterStartProgress = state->nav.easterProgress;
+                state->nav.easterTargetProgress = 1.0;
+                state->nav.easterAnimStartMs = NowMs();
+                state->nav.easterAnimating = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        break;
+
     case WM_LBUTTONDOWN:
         if (state) {
             SetFocus(hwnd);
             const int ptY = static_cast<int>(static_cast<short>(HIWORD(lParam)));
-            const int itemH = state->Scale(36);
-            const int hitIdx = (ptY >= 0 && itemH > 0) ? (ptY / itemH) : -1;
+            const int hitIdx = HitTestNavItem(*state, ptY);
             if (hitIdx >= 0 && hitIdx < kTabCount && hitIdx != state->nav.selectedIdx) {
                 HWND parent = GetParent(hwnd);
                 if (parent) {
@@ -665,23 +1002,46 @@ LRESULT CALLBACK NavSidebarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 FillRect(memDc, &rc, GetSysColorBrush(COLOR_BTNFACE));
 
                 const int itemH = state->Scale(36);
+                const int sepH = state->Scale(11);
                 HWND parent = GetParent(hwnd);
                 const COLORREF accent = parent ? state->GetEffectivePreviewAccent(parent) : RGB(0, 120, 212);
                 SetBkMode(memDc, TRANSPARENT);
 
+                // グループ区切り線（時計の書式 / クイックアクション / UClock について）
+                auto drawSeparatorAbove = [&](int idx) {
+                    const int lineY = GetNavItemTopY(*state, idx) - sepH / 2;
+                    RECT sepRc{ state->Scale(10), lineY, w - state->Scale(10), lineY + 1 };
+                    HBRUSH sepBr = CreateSolidBrush(RGB(218, 218, 218));
+                    if (sepBr) {
+                        FillRect(memDc, &sepRc, sepBr);
+                        DeleteObject(sepBr);
+                    }
+                };
+                drawSeparatorAbove(kTabGeneral);
+                drawSeparatorAbove(kTabAbout);
+
+                const bool aboutSelected = (state->nav.selectedIdx == kTabAbout);
+                const double easterP = aboutSelected ? std::clamp(state->nav.easterProgress, 0.0, 1.0) : 0.0;
+                constexpr COLORREF kUClockHandBlue = RGB(37, 133, 255);    // #2585FF（短針側メインブルー）
+                constexpr COLORREF kUClockHandCyan = RGB(14, 199, 241);    // #0EC7F1（長針側シアン）
+                constexpr COLORREF kUClockBarGoldTop = RGB(255, 208, 38);  // #FFD026（イースターバー上側イエロー）
+                constexpr COLORREF kUClockEmojiGold = RGB(235, 170, 0);    // #EBAA00（明るく映える山吹ゴールド）
+
                 for (int i = 0; i < kTabCount; ++i) {
                     const bool selected = (i == state->nav.selectedIdx);
                     const bool hovered = (!selected && i == state->nav.hoverIdx);
+                    const bool isAboutEaster = (i == kTabAbout && selected && easterP > 0.001);
+                    const int itemTop = GetNavItemTopY(*state, i);
                     RECT pillRc{
                         state->Scale(2),
-                        i * itemH + state->Scale(2),
+                        itemTop + state->Scale(2),
                         w - state->Scale(2),
-                        (i + 1) * itemH - state->Scale(2)
+                        itemTop + itemH - state->Scale(2)
                     };
 
+                    const COLORREF pillBg = selected ? RGB(226, 226, 226) : RGB(233, 233, 233);
                     if (selected || hovered) {
-                        const COLORREF fillCol = selected ? RGB(226, 226, 226) : RGB(233, 233, 233);
-                        HBRUSH bgBr = CreateSolidBrush(fillCol);
+                        HBRUSH bgBr = CreateSolidBrush(pillBg);
                         HGDIOBJ oldPen = SelectObject(memDc, GetStockObject(NULL_PEN));
                         HGDIOBJ oldBr = SelectObject(memDc, bgBr);
                         RoundRect(
@@ -703,8 +1063,50 @@ LRESULT CALLBACK NavSidebarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                     HGDIOBJ oldIconF = SelectObject(
                         memDc,
                         state->fluentIconFont ? state->fluentIconFont : state->uiFont);
-                    SetTextColor(memDc, selected ? accent : RGB(82, 82, 82));
-                    DrawTextW(memDc, navItem.glyph, -1, &iconRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    if (isAboutEaster) {
+                        // 5 秒ホバーで Emoji4 (\uF353) が下からふわっとフェードイン（解除時は逆再生）
+                        const int iw = iconRc.right - iconRc.left;
+                        const int ih = iconRc.bottom - iconRc.top;
+                        if (easterP < 0.65) {
+                            const double fadeOut = std::clamp(easterP / 0.65, 0.0, 1.0);
+                            SetTextColor(memDc, LerpColor(kUClockHandBlue, pillBg, fadeOut));
+                            DrawTextW(memDc, navItem.glyph, -1, &iconRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        }
+                        if (iw > 0 && ih > 0) {
+                            HDC iconDc = CreateCompatibleDC(memDc);
+                            HBITMAP iconBmp = CreateCompatibleBitmap(hdc, iw, ih);
+                            if (iconDc && iconBmp) {
+                                HGDIOBJ oldIBmp = SelectObject(iconDc, iconBmp);
+                                RECT localIRc{ 0, 0, iw, ih };
+                                HBRUSH pBr = CreateSolidBrush(pillBg);
+                                FillRect(iconDc, &localIRc, pBr);
+                                DeleteObject(pBr);
+                                HGDIOBJ oldIF = SelectObject(iconDc, state->fluentIconFont ? state->fluentIconFont : state->uiFont);
+                                SetBkMode(iconDc, TRANSPARENT);
+                                SetTextColor(iconDc, kUClockEmojiGold);
+                                DrawTextW(iconDc, L"\uF353", -1, &localIRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                                SelectObject(iconDc, oldIF);
+
+                                const int dy = static_cast<int>(std::round(static_cast<double>(state->Scale(10)) * (1.0 - easterP)));
+                                const int drawH = ih - dy;
+                                if (drawH > 0) {
+                                    BLENDFUNCTION bf{};
+                                    bf.BlendOp = AC_SRC_OVER;
+                                    bf.SourceConstantAlpha = static_cast<BYTE>(std::clamp(std::round(255.0 * std::min(1.0, easterP * 1.25)), 0.0, 255.0));
+                                    AlphaBlend(memDc, iconRc.left, iconRc.top + dy, iw, drawH, iconDc, 0, 0, iw, drawH, bf);
+                                }
+                                SelectObject(iconDc, oldIBmp);
+                            }
+                            if (iconBmp) DeleteObject(iconBmp);
+                            if (iconDc) DeleteDC(iconDc);
+                        }
+                    } else {
+                        const COLORREF iconCol = (i == kTabAbout && selected)
+                            ? kUClockHandBlue
+                            : (selected ? accent : RGB(82, 82, 82));
+                        SetTextColor(memDc, iconCol);
+                        DrawTextW(memDc, navItem.glyph, -1, &iconRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    }
                     SelectObject(memDc, oldIconF);
 
                     RECT textRc{
@@ -727,15 +1129,44 @@ LRESULT CALLBACK NavSidebarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                     const int barBottom = std::max(
                         barTop + barW,
                         static_cast<int>(std::round(state->nav.curBottom)));
-                    HPEN barPen = CreatePen(PS_SOLID, 1, accent);
-                    HBRUSH barBr = CreateSolidBrush(accent);
-                    HGDIOBJ oldPen = SelectObject(memDc, barPen);
-                    HGDIOBJ oldBr = SelectObject(memDc, barBr);
-                    RoundRect(memDc, barLeft, barTop, barLeft + barW, barBottom, barW, barW);
-                    SelectObject(memDc, oldBr);
-                    SelectObject(memDc, oldPen);
-                    DeleteObject(barBr);
-                    DeleteObject(barPen);
+                    if (aboutSelected) {
+                        // UClock について選択時：短針ブルー (#2585FF) -> 長針シアン (#0EC7F1)
+                        // イースターエッグ発動時は顔アイコンと揃うゴールド〜山吹色グラデーションへ変化
+                        const COLORREF topCol = (easterP > 0.001) ? LerpColor(kUClockHandBlue, kUClockBarGoldTop, easterP) : kUClockHandBlue;
+                        const COLORREF botCol = (easterP > 0.001) ? LerpColor(kUClockHandCyan, kUClockEmojiGold, easterP) : kUClockHandCyan;
+                        HRGN barRgn = CreateRoundRectRgn(barLeft, barTop, barLeft + barW + 1, barBottom + 1, barW, barW);
+                        const int savedClip = SaveDC(memDc);
+                        if (barRgn) {
+                            SelectClipRgn(memDc, barRgn);
+                        }
+                        TRIVERTEX verts[2]{};
+                        verts[0].x = barLeft;
+                        verts[0].y = barTop;
+                        verts[0].Red = static_cast<COLOR16>((topCol & 0xFFu) << 8);
+                        verts[0].Green = static_cast<COLOR16>(((topCol >> 8) & 0xFFu) << 8);
+                        verts[0].Blue = static_cast<COLOR16>(((topCol >> 16) & 0xFFu) << 8);
+                        verts[0].Alpha = 0xFF00;
+                        verts[1].x = barLeft + barW;
+                        verts[1].y = barBottom;
+                        verts[1].Red = static_cast<COLOR16>((botCol & 0xFFu) << 8);
+                        verts[1].Green = static_cast<COLOR16>(((botCol >> 8) & 0xFFu) << 8);
+                        verts[1].Blue = static_cast<COLOR16>(((botCol >> 16) & 0xFFu) << 8);
+                        verts[1].Alpha = 0xFF00;
+                        GRADIENT_RECT gRect{ 0, 1 };
+                        GradientFill(memDc, verts, 2, &gRect, 1, GRADIENT_FILL_RECT_V);
+                        RestoreDC(memDc, savedClip);
+                        if (barRgn) DeleteObject(barRgn);
+                    } else {
+                        HPEN barPen = CreatePen(PS_SOLID, 1, accent);
+                        HBRUSH barBr = CreateSolidBrush(accent);
+                        HGDIOBJ oldPen = SelectObject(memDc, barPen);
+                        HGDIOBJ oldBr = SelectObject(memDc, barBr);
+                        RoundRect(memDc, barLeft, barTop, barLeft + barW, barBottom, barW, barW);
+                        SelectObject(memDc, oldBr);
+                        SelectObject(memDc, oldPen);
+                        DeleteObject(barBr);
+                        DeleteObject(barPen);
+                    }
                 }
 
                 BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
@@ -746,6 +1177,10 @@ LRESULT CALLBACK NavSidebarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         EndPaint(hwnd, &ps);
         return 0;
     }
+
+    case WM_DESTROY:
+        KillTimer(hwnd, kAboutEasterTimerId);
+        return 0;
 
     default:
         break;
@@ -918,7 +1353,7 @@ void RefreshSlotRowsUi(HWND hwnd, QuickActionState& state, bool applyVisibility 
     }
 
     const int count = static_cast<int>(state.slots.size());
-    const bool isSnippetTab = (state.activeTab == 2);
+    const bool isSnippetTab = (state.activeTab == kTabSnippet);
     const bool canAdd = (count < kMaxSnippetSlots);
     const bool canRemove = (count > kMinSnippetSlots);
 
@@ -1014,9 +1449,9 @@ void FinishRightPaneTransition(HWND hwnd, QuickActionState& state) {
     state.paneFading = false;
     SendMessageW(hwnd, WM_SETREDRAW, FALSE, 0);
     SetActiveTabControlsVisible(hwnd, state, true);
-    if (state.activeTab == 3) {
+    if (state.activeTab == kTabShortcut) {
         ClearShortcutComboSelection(hwnd);
-    } else if (state.activeTab == 5) {
+    } else if (state.activeTab == kTabEyedropper) {
         UpdatePaletteUi(hwnd, state);
     }
     if (state.paneFadeHwnd && IsWindow(state.paneFadeHwnd)) {
@@ -1076,8 +1511,10 @@ bool CaptureRightPaneSnapshot(HWND hwnd, QuickActionState& state) {
                 const int ctrlId = GetDlgCtrlID(ctrl);
 
                 const bool isOwnerStatic =
+                    (ctrlId == kIdClockPreviewText) ||
                     (ctrlId == kIdAccentSwatch) ||
                     (ctrlId == kIdSnippetPreview) ||
+                    (ctrlId == kIdAboutIconBox) ||
                     (ctrlId >= kIdPaletteSwatchBase && ctrlId < kIdPaletteSwatchBase + kColorPaletteSlots);
 
                 if (isOwnerStatic) {
@@ -1127,7 +1564,7 @@ bool CaptureRightPaneSnapshot(HWND hwnd, QuickActionState& state) {
             for (HWND ctrl : tabCtrls) {
                 renderCtrlOffscreen(ctrl);
             }
-            if (state.activeTab == 2) {
+            if (state.activeTab == kTabSnippet) {
                 const int count = std::min(kMaxSnippetSlots, static_cast<int>(state.slots.size()));
                 for (int i = 0; i < count; ++i) {
                     renderCtrlOffscreen(GetDlgItem(hwnd, kIdSlotIconBase + i));
@@ -1152,6 +1589,11 @@ void SwitchActiveTab(HWND hwnd, QuickActionState& state, int newTab, bool animat
     const int clamped = std::clamp(newTab, 0, kTabCount - 1);
     const bool tabChanged = (clamped != state.activeTab);
 
+    if (HWND resetBtn = GetDlgItem(hwnd, kIdResetBtn)) {
+        // 「UClock について」タブには初期化対象の設定がないため無効化する
+        EnableWindow(resetBtn, (clamped != kTabAbout) ? TRUE : FALSE);
+    }
+
     if (animate && tabChanged) {
         state.paneFading = false;
         // 新しいページを表示する前に本物コントロールを隠し、即座に背景色キャンバスを表示する
@@ -1172,11 +1614,11 @@ void SwitchActiveTab(HWND hwnd, QuickActionState& state, int newTab, bool animat
         NavSidebarSetSelection(GetDlgItem(hwnd, kIdNavList), state, state.activeTab, true);
 
         // 非表示のまま最新値へ更新してから裏描画でスナップショットを取得
-        if (state.activeTab == 2) {
+        if (state.activeTab == kTabSnippet) {
             RefreshSlotRowsUi(hwnd, state, false);
-        } else if (state.activeTab == 3) {
+        } else if (state.activeTab == kTabShortcut) {
             ClearShortcutComboSelection(hwnd);
-        } else if (state.activeTab == 5) {
+        } else if (state.activeTab == kTabEyedropper) {
             UpdatePaletteUi(hwnd, state);
         }
 
@@ -1197,9 +1639,9 @@ void SwitchActiveTab(HWND hwnd, QuickActionState& state, int newTab, bool animat
     state.activeTab = clamped;
     NavSidebarSetSelection(GetDlgItem(hwnd, kIdNavList), state, state.activeTab, false);
     SetActiveTabControlsVisible(hwnd, state, true);
-    if (state.activeTab == 3) {
+    if (state.activeTab == kTabShortcut) {
         ClearShortcutComboSelection(hwnd);
-    } else if (state.activeTab == 5) {
+    } else if (state.activeTab == kTabEyedropper) {
         UpdatePaletteUi(hwnd, state);
     }
     InvalidateRect(hwnd, &state.contentPaneRect, FALSE);
@@ -1267,10 +1709,168 @@ void SelectComboByActionId(HWND combo, const ActionOption* options, size_t count
     SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(sel), 0);
 }
 
+std::wstring GetSelectedFontFamily(HWND hwnd, const QuickActionState& state) {
+    HWND fontCombo = GetDlgItem(hwnd, kIdFontFamilyCombo);
+    if (!fontCombo) return {};
+    const LRESULT sel = SendMessageW(fontCombo, CB_GETCURSEL, 0, 0);
+    if (sel >= 0 && static_cast<size_t>(sel) < state.fontEntries.size()) {
+        return state.fontEntries[static_cast<size_t>(sel)].name;
+    }
+    return {};
+}
+
+HFONT GetOrCreateComboItemFont(QuickActionState& state, const std::wstring& fontName) {
+    if (fontName.empty()) {
+        return state.uiFont;
+    }
+    auto it = state.comboFontCache.find(fontName);
+    if (it != state.comboFontCache.end()) {
+        return it->second ? it->second : state.uiFont;
+    }
+
+    LOGFONTW lf{};
+    lf.lfHeight = -MulDiv(21, static_cast<int>(state.dpi), 144);
+    lf.lfWeight = FW_NORMAL;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    wcsncpy_s(lf.lfFaceName, fontName.c_str(), _TRUNCATE);
+
+    HFONT created = CreateFontIndirectW(&lf);
+    state.comboFontCache.emplace(fontName, created);
+    return created ? created : state.uiFont;
+}
+
+void RebuildClockPreviewFont(HWND hwnd, QuickActionState& state) {
+    if (state.clockPreviewFont) {
+        DeleteObject(state.clockPreviewFont);
+        state.clockPreviewFont = nullptr;
+    }
+
+    const std::wstring fontFamily = Trim(GetSelectedFontFamily(hwnd, state));
+    double fontSize = 11.0;
+    if (!ParseDoubleOrFallback(GetControlText(hwnd, kIdClockFontSizeEdit), 11.0, fontSize) || fontSize <= 0.0) {
+        fontSize = 11.0;
+    }
+    fontSize = std::clamp(fontSize, 7.0, 28.0);
+
+    std::wstring weightName = L"Normal";
+    HWND weightCombo = GetDlgItem(hwnd, kIdClockFontWeightCombo);
+    if (weightCombo) {
+        const LRESULT sel = SendMessageW(weightCombo, CB_GETCURSEL, 0, 0);
+        if (sel >= 0 && sel < static_cast<LRESULT>(std::size(kClockFontWeights))) {
+            weightName = kClockFontWeights[sel];
+        }
+    }
+
+    LOGFONTW lf{};
+    // タスクバー実寸プレビューを維持するため、1.15 倍ではなく標準 DPI 基準で生成
+    lf.lfHeight = -MulDiv(static_cast<int>(fontSize * 10.0), static_cast<int>(state.dpi), 720);
+    lf.lfWeight = ParseWeightToGdi(weightName);
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    const std::wstring face = fontFamily.empty() ? L"Segoe UI Variable Small" : fontFamily;
+    wcsncpy_s(lf.lfFaceName, face.c_str(), _TRUNCATE);
+
+    state.clockPreviewFont = CreateFontIndirectW(&lf);
+}
+
+void UpdateClockPreviewText(HWND hwnd, QuickActionState& state, bool forceRedraw = false) {
+    const std::wstring pattern = GetControlText(hwnd, kIdClockPatternEdit);
+    std::wstring locale = L"ja";
+    HWND localeCombo = GetDlgItem(hwnd, kIdClockLocaleCombo);
+    if (localeCombo && SendMessageW(localeCombo, CB_GETCURSEL, 0, 0) == 1) {
+        locale = L"en";
+    }
+
+    const std::wstring formatted = ClockFormatter::FormatNow(pattern, locale);
+    if (!forceRedraw && state.clockPreviewText == formatted) {
+        return;
+    }
+
+    state.clockPreviewText = formatted;
+    HWND previewCtrl = GetDlgItem(hwnd, kIdClockPreviewText);
+    if (previewCtrl) {
+        InvalidateRect(previewCtrl, nullptr, FALSE);
+    }
+}
+
+void PopulateClockTabFromConfig(HWND hwnd, QuickActionState& state, const UClockConfig& cfg) {
+    SetWindowTextW(GetDlgItem(hwnd, kIdClockPatternEdit), cfg.pattern.c_str());
+
+    if (HWND localeCombo = GetDlgItem(hwnd, kIdClockLocaleCombo)) {
+        const bool isEn = (_wcsicmp(cfg.locale.c_str(), L"en") == 0);
+        SendMessageW(localeCombo, CB_SETCURSEL, isEn ? 1 : 0, 0);
+    }
+
+    SetWindowTextW(GetDlgItem(hwnd, kIdClockIntervalEdit), std::to_wstring(cfg.updateIntervalMs).c_str());
+
+    if (HWND fontCombo = GetDlgItem(hwnd, kIdFontFamilyCombo)) {
+        int selIdx = 0;
+        const std::wstring targetFont = Trim(cfg.fontFamily);
+        if (!targetFont.empty()) {
+            bool found = false;
+            for (size_t i = 1; i < state.fontEntries.size(); ++i) {
+                if (_wcsicmp(state.fontEntries[i].name.c_str(), targetFont.c_str()) == 0) {
+                    selIdx = static_cast<int>(i);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                state.fontEntries.push_back(FontEntry{ targetFont, false });
+                SendMessageW(fontCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(targetFont.c_str()));
+                selIdx = static_cast<int>(state.fontEntries.size() - 1);
+            }
+        }
+        SendMessageW(fontCombo, CB_SETCURSEL, static_cast<WPARAM>(selIdx), 0);
+    }
+
+    SetWindowTextW(GetDlgItem(hwnd, kIdClockFontSizeEdit), FormatDoubleForEdit(cfg.fontSize, true).c_str());
+    SetWindowTextW(GetDlgItem(hwnd, kIdClockLineHeightEdit), FormatDoubleForEdit(cfg.lineHeight, true).c_str());
+
+    if (HWND weightCombo = GetDlgItem(hwnd, kIdClockFontWeightCombo)) {
+        int selIdx = 1; // Normal
+        for (size_t i = 0; i < std::size(kClockFontWeights); ++i) {
+            if (_wcsicmp(cfg.fontWeight.c_str(), kClockFontWeights[i]) == 0) {
+                selIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        SendMessageW(weightCombo, CB_SETCURSEL, static_cast<WPARAM>(selIdx), 0);
+    }
+
+    SetWindowTextW(GetDlgItem(hwnd, kIdClockMarginLeftEdit), FormatDoubleForEdit(cfg.marginLeft, false).c_str());
+    SetWindowTextW(GetDlgItem(hwnd, kIdClockMarginTopEdit), FormatDoubleForEdit(cfg.marginTop, false).c_str());
+    SetWindowTextW(GetDlgItem(hwnd, kIdClockMarginRightEdit), FormatDoubleForEdit(cfg.marginRight, false).c_str());
+    SetWindowTextW(GetDlgItem(hwnd, kIdClockMarginBottomEdit), FormatDoubleForEdit(cfg.marginBottom, false).c_str());
+
+    SendMessageW(
+        GetDlgItem(hwnd, kIdClockRelaxClipCheck),
+        BM_SETCHECK,
+        cfg.relaxParentClip ? BST_CHECKED : BST_UNCHECKED,
+        0);
+
+    if (HWND presetCombo = GetDlgItem(hwnd, kIdClockPresetCombo)) {
+        SendMessageW(presetCombo, CB_SETCURSEL, 0, 0);
+    }
+
+    RebuildClockPreviewFont(hwnd, state);
+    UpdateClockPreviewText(hwnd, state, true);
+}
+
 void PopulateFromConfig(HWND hwnd, QuickActionState& state, const UClockConfig& cfg) {
     state.suppressChangeEvents = true;
 
-    // タブ 0: 全般
+    // タブ 0: 時計の書式
+    PopulateClockTabFromConfig(hwnd, state, cfg);
+    const std::wstring exePath = ConfigManager::GetModuleDirectory(state.hInstance) + L"\\UClock.exe";
+    SendMessageW(
+        GetDlgItem(hwnd, kIdClockStartupCheck),
+        BM_SETCHECK,
+        StartupManager::IsEnabled(exePath) ? BST_CHECKED : BST_UNCHECKED,
+        0);
+
+    // タブ 1: 全般
     SelectComboByActionId(GetDlgItem(hwnd, kIdWheelUpCombo), kWheelActions, std::size(kWheelActions), cfg.wheelUpAction, 1);
     SelectComboByActionId(GetDlgItem(hwnd, kIdWheelDownCombo), kWheelActions, std::size(kWheelActions), cfg.wheelDownAction, 2);
     SelectComboByActionId(GetDlgItem(hwnd, kIdDblClickActionCombo), kDblClickActions, std::size(kDblClickActions), cfg.doubleClickAction, 1);
@@ -1279,7 +1879,7 @@ void PopulateFromConfig(HWND hwnd, QuickActionState& state, const UClockConfig& 
     SelectComboByActionId(GetDlgItem(hwnd, kIdAccentModeCombo), kAccentModes, std::size(kAccentModes), cfg.accentColorMode, 0);
     state.customAccentColor = ParseHexToColorRef(cfg.accentColorHex);
 
-    // タブ 1: タイマー
+    // タブ 2: タイマー
     HWND stepCombo = GetDlgItem(hwnd, kIdWheelStepCombo);
     if (stepCombo) {
         int selIdx = 0;
@@ -1296,7 +1896,7 @@ void PopulateFromConfig(HWND hwnd, QuickActionState& state, const UClockConfig& 
     SendMessageW(GetDlgItem(hwnd, kIdConfirmCancelCheck), BM_SETCHECK, cfg.confirmTimerCancel ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(hwnd, kIdMenuShowPomodoroCheck), BM_SETCHECK, cfg.menuShowTimer ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    // タブ 2: 定型テキスト
+    // タブ 3: 定型テキスト
     SendMessageW(GetDlgItem(hwnd, kIdSnippetLoopCheck), BM_SETCHECK, cfg.snippetLoop ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(hwnd, kIdMenuShowCopyCheck), BM_SETCHECK, cfg.menuShowSnippet ? BST_CHECKED : BST_UNCHECKED, 0);
     state.slots = cfg.snippetSlots;
@@ -1305,12 +1905,12 @@ void PopulateFromConfig(HWND hwnd, QuickActionState& state, const UClockConfig& 
     }
     state.activePreviewSlotIndex = 0;
 
-    // タブ 3: ショートカット
+    // タブ 4: ショートカット
     SetWindowTextW(GetDlgItem(hwnd, kIdShortcutCombo), cfg.shortcutKeys.empty() ? L"Win+Tab" : cfg.shortcutKeys.c_str());
     ClearShortcutComboSelection(hwnd);
     SendMessageW(GetDlgItem(hwnd, kIdMenuShowShortcutCheck), BM_SETCHECK, cfg.menuShowShortcut ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    // タブ 4: カフェイン
+    // タブ 5: カフェイン
     HWND cafCombo = GetDlgItem(hwnd, kIdCaffeineMaxCombo);
     if (cafCombo) {
         int selIdx = 0;
@@ -1324,7 +1924,7 @@ void PopulateFromConfig(HWND hwnd, QuickActionState& state, const UClockConfig& 
     }
     SendMessageW(GetDlgItem(hwnd, kIdMenuShowCaffeineCheck), BM_SETCHECK, cfg.menuShowCaffeine ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    // タブ 5: スポイト
+    // タブ 6: スポイト
     state.paletteHex = cfg.colorPalette;
     SendMessageW(GetDlgItem(hwnd, kIdEyedropperAutoCopyCheck), BM_SETCHECK, cfg.eyedropperAutoCopy ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(hwnd, kIdEyedropperLoopCheck), BM_SETCHECK, cfg.eyedropperLoop ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1337,8 +1937,128 @@ void PopulateFromConfig(HWND hwnd, QuickActionState& state, const UClockConfig& 
     SwitchActiveTab(hwnd, state, state.activeTab, false);
 }
 
+// 現在選択中のタブの設定項目だけを初期値へ戻す
+void ResetActiveTabToDefaults(HWND hwnd, QuickActionState& state) {
+    UClockConfig defCfg;
+    state.suppressChangeEvents = true;
+
+    switch (state.activeTab) {
+    case kTabClockFormat:
+        PopulateClockTabFromConfig(hwnd, state, defCfg);
+        break;
+    case kTabGeneral:
+        SelectComboByActionId(GetDlgItem(hwnd, kIdWheelUpCombo), kWheelActions, std::size(kWheelActions), defCfg.wheelUpAction, 1);
+        SelectComboByActionId(GetDlgItem(hwnd, kIdWheelDownCombo), kWheelActions, std::size(kWheelActions), defCfg.wheelDownAction, 2);
+        SelectComboByActionId(GetDlgItem(hwnd, kIdDblClickActionCombo), kDblClickActions, std::size(kDblClickActions), defCfg.doubleClickAction, 1);
+        SetWindowTextW(GetDlgItem(hwnd, kIdChargeThresholdEdit), std::to_wstring(defCfg.chargeThreshold).c_str());
+        SendMessageW(GetDlgItem(hwnd, kIdChargePreventRepeatCheck), BM_SETCHECK, defCfg.chargePreventRepeat ? BST_CHECKED : BST_UNCHECKED, 0);
+        SelectComboByActionId(GetDlgItem(hwnd, kIdAccentModeCombo), kAccentModes, std::size(kAccentModes), defCfg.accentColorMode, 0);
+        state.customAccentColor = ParseHexToColorRef(defCfg.accentColorHex);
+        break;
+    case kTabTimer:
+        if (HWND stepCombo = GetDlgItem(hwnd, kIdWheelStepCombo)) {
+            int selIdx = 0;
+            for (size_t i = 0; i < std::size(kWheelSteps); ++i) {
+                if (kWheelSteps[i] == defCfg.wheelStepMinutes) {
+                    selIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+            SendMessageW(stepCombo, CB_SETCURSEL, static_cast<WPARAM>(selIdx), 0);
+        }
+        SetWindowTextW(GetDlgItem(hwnd, kIdPomodoroMinutesEdit), std::to_wstring(defCfg.timerMinutes).c_str());
+        SendMessageW(GetDlgItem(hwnd, kIdNotifyCheck), BM_SETCHECK, defCfg.enableTimerNotification ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(GetDlgItem(hwnd, kIdConfirmCancelCheck), BM_SETCHECK, defCfg.confirmTimerCancel ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(GetDlgItem(hwnd, kIdMenuShowPomodoroCheck), BM_SETCHECK, defCfg.menuShowTimer ? BST_CHECKED : BST_UNCHECKED, 0);
+        break;
+    case kTabSnippet:
+        SendMessageW(GetDlgItem(hwnd, kIdSnippetLoopCheck), BM_SETCHECK, defCfg.snippetLoop ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(GetDlgItem(hwnd, kIdMenuShowCopyCheck), BM_SETCHECK, defCfg.menuShowSnippet ? BST_CHECKED : BST_UNCHECKED, 0);
+        state.slots = defCfg.snippetSlots;
+        if (state.slots.empty()) {
+            state.slots.push_back({ L"\uE823", L"yyyy/mm/dd(ddd) HH:nn:ss" });
+        }
+        state.activePreviewSlotIndex = 0;
+        break;
+    case kTabShortcut:
+        SetWindowTextW(GetDlgItem(hwnd, kIdShortcutCombo), defCfg.shortcutKeys.empty() ? L"Win+Tab" : defCfg.shortcutKeys.c_str());
+        ClearShortcutComboSelection(hwnd);
+        SendMessageW(GetDlgItem(hwnd, kIdMenuShowShortcutCheck), BM_SETCHECK, defCfg.menuShowShortcut ? BST_CHECKED : BST_UNCHECKED, 0);
+        break;
+    case kTabCaffeine:
+        if (HWND cafCombo = GetDlgItem(hwnd, kIdCaffeineMaxCombo)) {
+            int selIdx = 0;
+            for (size_t i = 0; i < std::size(kCaffeineDurations); ++i) {
+                if (kCaffeineDurations[i].minutes == defCfg.caffeineMaxMinutes) {
+                    selIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+            SendMessageW(cafCombo, CB_SETCURSEL, static_cast<WPARAM>(selIdx), 0);
+        }
+        SendMessageW(GetDlgItem(hwnd, kIdMenuShowCaffeineCheck), BM_SETCHECK, defCfg.menuShowCaffeine ? BST_CHECKED : BST_UNCHECKED, 0);
+        break;
+    case kTabEyedropper:
+        KillTimer(hwnd, kPaletteCopyFeedbackTimerId);
+        state.copiedPaletteFeedbackIdx = -1;
+        state.paletteHex = defCfg.colorPalette;
+        SendMessageW(GetDlgItem(hwnd, kIdEyedropperAutoCopyCheck), BM_SETCHECK, defCfg.eyedropperAutoCopy ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(GetDlgItem(hwnd, kIdEyedropperLoopCheck), BM_SETCHECK, defCfg.eyedropperLoop ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(GetDlgItem(hwnd, kIdMenuShowEyedropperCheck), BM_SETCHECK, defCfg.menuShowEyedropper ? BST_CHECKED : BST_UNCHECKED, 0);
+        break;
+    default:
+        break;
+    }
+
+    state.suppressChangeEvents = false;
+    if (state.activeTab == kTabGeneral) {
+        UpdateAccentUi(hwnd, state);
+        UpdateChargeNotchLabel(hwnd);
+    } else if (state.activeTab == kTabSnippet) {
+        RefreshSlotRowsUi(hwnd, state);
+    } else if (state.activeTab == kTabEyedropper) {
+        UpdatePaletteUi(hwnd, state);
+    }
+}
+
 bool SaveAndApply(HWND hwnd, QuickActionState& state) {
     UClockConfig cfg = ConfigManager::Load(state.iniPath);
+
+    // タブ 0: 時計の書式 検証＆読込
+    const std::wstring pattern = GetControlText(hwnd, kIdClockPatternEdit);
+    if (pattern.empty()) {
+        MessageBoxW(hwnd, L"表示書式パターンを入力してください。", L"UClock 設定エラー", MB_OK | MB_ICONWARNING);
+        SwitchActiveTab(hwnd, state, kTabClockFormat);
+        return false;
+    }
+    int intervalMs = 500;
+    if (!ParseIntOrFallback(GetControlText(hwnd, kIdClockIntervalEdit), 500, intervalMs) ||
+        intervalMs < 100 || intervalMs > 60000) {
+        MessageBoxW(hwnd, L"更新間隔は 100〜60000 の整数（ミリ秒）で入力してください。", L"UClock 設定エラー", MB_OK | MB_ICONWARNING);
+        SwitchActiveTab(hwnd, state, kTabClockFormat);
+        return false;
+    }
+    double fontSize = 11.0;
+    if (!ParseDoubleOrFallback(GetControlText(hwnd, kIdClockFontSizeEdit), 0.0, fontSize) || fontSize < 0.0 || fontSize > 72.0) {
+        MessageBoxW(hwnd, L"フォントサイズは 0〜72 の数値で入力してください（0 で標準維持）。", L"UClock 設定エラー", MB_OK | MB_ICONWARNING);
+        SwitchActiveTab(hwnd, state, kTabClockFormat);
+        return false;
+    }
+    double lineHeight = 12.0;
+    if (!ParseDoubleOrFallback(GetControlText(hwnd, kIdClockLineHeightEdit), 0.0, lineHeight) || lineHeight < 0.0 || lineHeight > 100.0) {
+        MessageBoxW(hwnd, L"行間は 0〜100 の数値で入力してください（0 で自動）。", L"UClock 設定エラー", MB_OK | MB_ICONWARNING);
+        SwitchActiveTab(hwnd, state, kTabClockFormat);
+        return false;
+    }
+    double mLeft = 0.0, mTop = 0.0, mRight = 0.0, mBottom = 0.0;
+    if (!ParseDoubleOrFallback(GetControlText(hwnd, kIdClockMarginLeftEdit), 0.0, mLeft) ||
+        !ParseDoubleOrFallback(GetControlText(hwnd, kIdClockMarginTopEdit), 0.0, mTop) ||
+        !ParseDoubleOrFallback(GetControlText(hwnd, kIdClockMarginRightEdit), 0.0, mRight) ||
+        !ParseDoubleOrFallback(GetControlText(hwnd, kIdClockMarginBottomEdit), 0.0, mBottom)) {
+        MessageBoxW(hwnd, L"余白（左・上・右・下）には数値を入力してください。", L"UClock 設定エラー", MB_OK | MB_ICONWARNING);
+        SwitchActiveTab(hwnd, state, kTabClockFormat);
+        return false;
+    }
 
     int pomMinutes = 25;
     if (!ParseIntInRange(GetControlText(hwnd, kIdPomodoroMinutesEdit), 1, 180, pomMinutes)) {
@@ -1347,7 +2067,7 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
             L"タイマーの既定時間は 1〜180 の整数（分）で入力してください。",
             L"UClock 設定エラー",
             MB_OK | MB_ICONWARNING);
-        SwitchActiveTab(hwnd, state, 1);
+        SwitchActiveTab(hwnd, state, kTabTimer);
         return false;
     }
 
@@ -1358,7 +2078,7 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
             L"チャージしきい値は 60〜2400 の整数で入力してください。\n（「スクロールで計測...」ボタンで自動設定できます）",
             L"UClock 設定エラー",
             MB_OK | MB_ICONWARNING);
-        SwitchActiveTab(hwnd, state, 0);
+        SwitchActiveTab(hwnd, state, kTabGeneral);
         return false;
     }
 
@@ -1369,11 +2089,32 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
             L"ショートカットキーの指定が正しくありません。\n例: Win+Tab, Win+Shift+S, Ctrl+Alt+T",
             L"UClock 設定エラー",
             MB_OK | MB_ICONWARNING);
-        SwitchActiveTab(hwnd, state, 3);
+        SwitchActiveTab(hwnd, state, kTabShortcut);
         return false;
     }
 
-    // タブ 0: 全般
+    // タブ 0: 時計の書式 反映
+    cfg.pattern = pattern;
+    HWND localeCombo = GetDlgItem(hwnd, kIdClockLocaleCombo);
+    cfg.locale = (localeCombo && SendMessageW(localeCombo, CB_GETCURSEL, 0, 0) == 1) ? L"en" : L"ja";
+    cfg.updateIntervalMs = intervalMs;
+    cfg.fontFamily = Trim(GetSelectedFontFamily(hwnd, state));
+    cfg.fontSize = fontSize;
+    cfg.lineHeight = lineHeight;
+    cfg.fontWeight = L"Normal";
+    if (HWND weightCombo = GetDlgItem(hwnd, kIdClockFontWeightCombo)) {
+        const LRESULT sel = SendMessageW(weightCombo, CB_GETCURSEL, 0, 0);
+        if (sel >= 0 && sel < static_cast<LRESULT>(std::size(kClockFontWeights))) {
+            cfg.fontWeight = kClockFontWeights[sel];
+        }
+    }
+    cfg.marginLeft = mLeft;
+    cfg.marginTop = mTop;
+    cfg.marginRight = mRight;
+    cfg.marginBottom = mBottom;
+    cfg.relaxParentClip = (SendMessageW(GetDlgItem(hwnd, kIdClockRelaxClipCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+    // タブ 1: 全般
     const LRESULT upSel = SendMessageW(GetDlgItem(hwnd, kIdWheelUpCombo), CB_GETCURSEL, 0, 0);
     if (upSel >= 0 && upSel < static_cast<LRESULT>(std::size(kWheelActions))) {
         cfg.wheelUpAction = kWheelActions[upSel].id;
@@ -1396,7 +2137,7 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
     cfg.chargeThreshold = chargeThreshold;
     cfg.chargePreventRepeat = (SendMessageW(GetDlgItem(hwnd, kIdChargePreventRepeatCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-    // タブ 1: タイマー
+    // タブ 2: タイマー
     const LRESULT stepSel = SendMessageW(GetDlgItem(hwnd, kIdWheelStepCombo), CB_GETCURSEL, 0, 0);
     if (stepSel >= 0 && stepSel < static_cast<LRESULT>(std::size(kWheelSteps))) {
         cfg.wheelStepMinutes = kWheelSteps[stepSel];
@@ -1406,7 +2147,7 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
     cfg.confirmTimerCancel = (SendMessageW(GetDlgItem(hwnd, kIdConfirmCancelCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.menuShowTimer = (SendMessageW(GetDlgItem(hwnd, kIdMenuShowPomodoroCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-    // タブ 2: 定型テキスト
+    // タブ 3: 定型テキスト
     ReadSlotsFromControls(hwnd, state);
     cfg.snippetLoop = (SendMessageW(GetDlgItem(hwnd, kIdSnippetLoopCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.menuShowSnippet = (SendMessageW(GetDlgItem(hwnd, kIdMenuShowCopyCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1417,18 +2158,18 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
         }
     }
 
-    // タブ 3: ショートカット
+    // タブ 4: ショートカット
     cfg.shortcutKeys = shortcutText;
     cfg.menuShowShortcut = (SendMessageW(GetDlgItem(hwnd, kIdMenuShowShortcutCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-    // タブ 4: カフェイン
+    // タブ 5: カフェイン
     const LRESULT cafSel = SendMessageW(GetDlgItem(hwnd, kIdCaffeineMaxCombo), CB_GETCURSEL, 0, 0);
     if (cafSel >= 0 && cafSel < static_cast<LRESULT>(std::size(kCaffeineDurations))) {
         cfg.caffeineMaxMinutes = kCaffeineDurations[cafSel].minutes;
     }
     cfg.menuShowCaffeine = (SendMessageW(GetDlgItem(hwnd, kIdMenuShowCaffeineCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-    // タブ 5: スポイト
+    // タブ 6: スポイト
     cfg.colorPalette = state.paletteHex;
     cfg.eyedropperAutoCopy = (SendMessageW(GetDlgItem(hwnd, kIdEyedropperAutoCopyCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.eyedropperLoop = (SendMessageW(GetDlgItem(hwnd, kIdEyedropperLoopCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1441,6 +2182,18 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
             L"UClock 保存エラー",
             MB_OK | MB_ICONERROR);
         return false;
+    }
+
+    // スタートアップ登録のショートカット作成／削除を反映
+    const bool wantStartup =
+        (SendMessageW(GetDlgItem(hwnd, kIdClockStartupCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
+    const std::wstring exePath = ConfigManager::GetModuleDirectory(state.hInstance) + L"\\UClock.exe";
+    if (!StartupManager::SetEnabled(exePath, wantStartup)) {
+        MessageBoxW(
+            hwnd,
+            L"スタートアップ登録の更新に失敗しました。",
+            L"UClock 警告",
+            MB_OK | MB_ICONWARNING);
     }
 
     state.baseConfig = cfg;
@@ -1461,12 +2214,22 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         LOGFONTW helpLf = ncm.lfMessageFont;
         helpLf.lfHeight = -MulDiv(9, static_cast<int>(state.dpi), 72);
         state.helpFont = CreateFontIndirectW(&helpLf);
+        LOGFONTW linkLf = helpLf;
+        linkLf.lfUnderline = TRUE;
+        state.aboutLinkFont = CreateFontIndirectW(&linkLf);
+        LOGFONTW titleLf = ncm.lfMessageFont;
+        titleLf.lfHeight = -MulDiv(15, static_cast<int>(state.dpi), 72);
+        titleLf.lfWeight = FW_SEMIBOLD;
+        state.aboutTitleFont = CreateFontIndirectW(&titleLf);
         state.ownsUiFonts = true;
     } else {
         state.uiFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
         state.helpFont = state.uiFont;
         state.ownsUiFonts = false;
     }
+    state.aboutBigIcon = static_cast<HICON>(LoadImageW(
+        state.hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        S(48), S(48), LR_DEFAULTCOLOR));
     state.fluentIconFont = CreateFontW(
         -MulDiv(25, static_cast<int>(state.dpi), 144),
         0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -1478,12 +2241,12 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
     state.tabPageBgBrush = CreateSolidBrush(state.tabPageBgColor);
 
     const int margin = S(12);
-    const int navW = S(152);
+    const int navW = S(156);
     const int navGap = S(10);
     const int paneX = margin + navW + navGap;
     const int paneY = S(12);
-    const int paneW = S(548);
-    const int paneH = S(372);
+    const int paneW = S(544);
+    const int paneH = S(488);
     state.contentPaneRect = RECT{ paneX, paneY, paneX + paneW, paneY + paneH };
 
     // 左サイドバー（Windows 11 設定風のアニメーション付きカテゴリ一覧）
@@ -1511,7 +2274,143 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
     const int pageBottom = paneY + paneH - S(12);
 
     // ==========================================================================
-    // タブ 0: 全般（割り当て・共通チャージ操作・アクセントカラー）
+    // タブ 0: 時計の書式（プレビュー・表示書式・スタイル・自動起動）
+    // ==========================================================================
+    {
+        int y = pageY;
+        const int gx = pageX;
+        const int gw = pageW;
+        const int labelX = gx + S(14);
+        const int labelW = S(108);
+        const int fieldX = labelX + labelW + S(6);
+        const int fieldW = gw - S(28) - labelW - S(6);
+
+        // 1. リアルタイムプレビュー枠
+        AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"BUTTON", L"表示プレビュー",
+            BS_GROUPBOX, 0, gx, y, gw, S(74), 0, state.uiFont));
+        AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"STATIC", L"",
+            SS_OWNERDRAW, WS_EX_STATICEDGE,
+            gx + S(14), y + S(21), gw - S(28), S(42), kIdClockPreviewText, state.uiFont));
+
+        y += S(82);
+
+        // 2. 表示書式設定グループ
+        const int fmtGroupY = y;
+        AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"BUTTON", L"表示書式設定",
+            BS_GROUPBOX, 0, gx, fmtGroupY, gw, S(158), 0, state.uiFont));
+
+        int innerY = fmtGroupY + S(23);
+        AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"プリセット:", SS_LEFT, 0, labelX, innerY + S(3), labelW, S(20), 0, state.uiFont));
+        HWND presetCombo = AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"COMBOBOX", L"",
+            CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 0,
+            fieldX, innerY, fieldW, S(200), kIdClockPresetCombo, state.uiFont));
+        for (const auto& preset : kClockPresets) {
+            SendMessageW(presetCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(preset.label));
+        }
+
+        innerY += S(29);
+        AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"書式パターン:", SS_LEFT, 0, labelX, innerY + S(3), labelW, S(20), 0, state.uiFont));
+        AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"EDIT", L"",
+            ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE,
+            fieldX, innerY, fieldW, S(23), kIdClockPatternEdit, state.uiFont));
+
+        innerY += S(27);
+        AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"STATIC",
+            L"トークン: yyyy/yy=年  mm/m=月  dd/d=日  ddd/dddd=曜日  HH/h=時  nn=分  ss=秒  tt=午前/午後  \\n=改行",
+            SS_LEFT, 0, labelX, innerY, gw - S(28), S(32), 0, state.helpFont));
+
+        innerY += S(37);
+        AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"曜日・月の言語:", SS_LEFT, 0, labelX, innerY + S(3), labelW, S(20), 0, state.uiFont));
+        HWND localeCombo = AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"COMBOBOX", L"",
+            CBS_DROPDOWNLIST | WS_TABSTOP, 0,
+            fieldX, innerY, S(130), S(100), kIdClockLocaleCombo, state.uiFont));
+        SendMessageW(localeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"日本語 (ja)"));
+        SendMessageW(localeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"英語 (en)"));
+
+        AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"更新間隔(ms):", SS_LEFT, 0, fieldX + S(146), innerY + S(3), S(90), S(20), 0, state.uiFont));
+        AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"EDIT", L"",
+            ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP, WS_EX_CLIENTEDGE,
+            fieldX + S(240), innerY, fieldW - S(240), S(23), kIdClockIntervalEdit, state.uiFont));
+
+        y += S(166);
+
+        // 3. 見た目・スタイル設定グループ
+        const int styleGroupY = y;
+        AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"BUTTON", L"見た目・スタイル設定",
+            BS_GROUPBOX, 0, gx, styleGroupY, gw, S(182), 0, state.uiFont));
+
+        innerY = styleGroupY + S(23);
+        AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"フォント:", SS_LEFT, 0, labelX, innerY + S(3), labelW, S(20), 0, state.uiFont));
+        HWND fontCombo = AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"COMBOBOX", L"",
+            CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP, 0,
+            fieldX, innerY, fieldW, S(280), kIdFontFamilyCombo, state.uiFont));
+        SendMessageW(fontCombo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(18));
+        SendMessageW(fontCombo, CB_SETITEMHEIGHT, 0, S(24));
+        state.fontEntries = CollectInstalledFonts(hwnd);
+        for (const auto& entry : state.fontEntries) {
+            const wchar_t* lbl = entry.name.empty() ? L"（標準フォントを維持）" : entry.name.c_str();
+            SendMessageW(fontCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl));
+        }
+
+        innerY += S(29);
+        AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"サイズ (0=標準):", SS_LEFT, 0, labelX, innerY + S(3), labelW, S(20), 0, state.uiFont));
+        AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"EDIT", L"",
+            ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE,
+            fieldX, innerY, S(86), S(23), kIdClockFontSizeEdit, state.uiFont));
+
+        AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"行間 px (0=自動):", SS_LEFT, 0, fieldX + S(104), innerY + S(3), S(108), S(20), 0, state.uiFont));
+        AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"EDIT", L"",
+            ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE,
+            fieldX + S(216), innerY, fieldW - S(216), S(23), kIdClockLineHeightEdit, state.uiFont));
+
+        innerY += S(29);
+        AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"文字の太さ:", SS_LEFT, 0, labelX, innerY + S(3), labelW, S(20), 0, state.uiFont));
+        HWND weightCombo = AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"COMBOBOX", L"",
+            CBS_DROPDOWNLIST | WS_TABSTOP, 0,
+            fieldX, innerY, S(140), S(140), kIdClockFontWeightCombo, state.uiFont));
+        for (const auto* wName : kClockFontWeights) {
+            SendMessageW(weightCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wName));
+        }
+
+        innerY += S(29);
+        AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"余白 (左/上/右/下):", SS_LEFT, 0, labelX, innerY + S(3), labelW, S(20), 0, state.uiFont));
+        const int mBoxW = S(68);
+        const int mGap = S(10);
+        AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, fieldX + (mBoxW + mGap) * 0, innerY, mBoxW, S(23), kIdClockMarginLeftEdit, state.uiFont));
+        AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, fieldX + (mBoxW + mGap) * 1, innerY, mBoxW, S(23), kIdClockMarginTopEdit, state.uiFont));
+        AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, fieldX + (mBoxW + mGap) * 2, innerY, mBoxW, S(23), kIdClockMarginRightEdit, state.uiFont));
+        AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, fieldX + (mBoxW + mGap) * 3, innerY, mBoxW, S(23), kIdClockMarginBottomEdit, state.uiFont));
+
+        innerY += S(31);
+        AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"BUTTON",
+            L"親コンテナの高さ・余白制限を緩和する（細いタスクバーでの見切れ防止）",
+            BS_AUTOCHECKBOX | WS_TABSTOP, 0,
+            labelX, innerY, gw - S(28), S(22), kIdClockRelaxClipCheck, state.uiFont));
+
+        y += S(190);
+        AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"BUTTON",
+            L"Windows 起動時に UClock を自動起動する（スタートアップにショートカットを作成）",
+            BS_AUTOCHECKBOX | WS_TABSTOP, 0,
+            pageX + S(4), y, pageW - S(8), S(22), kIdClockStartupCheck, state.uiFont));
+    }
+
+    // ==========================================================================
+    // タブ 1: 全般（割り当て・共通チャージ操作・アクセントカラー）
     // ==========================================================================
     {
         int y = pageY;
@@ -1522,20 +2421,20 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         const int fieldX = ix + labelW + S(8);
         const int fieldW = gw - S(28) - labelW - S(8);
 
-        AddToTab(0, CreateChild(
+        AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"操作の割り当て（タスクバー時計上での操作）",
             BS_GROUPBOX, 0, gx, y, gw, S(128), 0, state.uiFont));
 
         int iy = y + S(24);
-        AddToTab(0, CreateChild(hwnd, state.hInstance, L"STATIC", L"上スクロール:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
-        HWND upCb = AddToTab(0, CreateChild(
+        AddToTab(kTabGeneral, CreateChild(hwnd, state.hInstance, L"STATIC", L"上スクロール:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
+        HWND upCb = AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"COMBOBOX", L"",
             CBS_DROPDOWNLIST | WS_TABSTOP, 0,
             fieldX, iy, fieldW, S(180), kIdWheelUpCombo, state.uiFont));
 
         iy += S(31);
-        AddToTab(0, CreateChild(hwnd, state.hInstance, L"STATIC", L"下スクロール:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
-        HWND downCb = AddToTab(0, CreateChild(
+        AddToTab(kTabGeneral, CreateChild(hwnd, state.hInstance, L"STATIC", L"下スクロール:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
+        HWND downCb = AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"COMBOBOX", L"",
             CBS_DROPDOWNLIST | WS_TABSTOP, 0,
             fieldX, iy, fieldW, S(180), kIdWheelDownCombo, state.uiFont));
@@ -1546,8 +2445,8 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         }
 
         iy += S(31);
-        AddToTab(0, CreateChild(hwnd, state.hInstance, L"STATIC", L"ダブルクリック:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
-        HWND dblCb = AddToTab(0, CreateChild(
+        AddToTab(kTabGeneral, CreateChild(hwnd, state.hInstance, L"STATIC", L"ダブルクリック:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
+        HWND dblCb = AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"COMBOBOX", L"",
             CBS_DROPDOWNLIST | WS_TABSTOP, 0,
             fieldX, iy, fieldW, S(180), kIdDblClickActionCombo, state.uiFont));
@@ -1558,47 +2457,47 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         y += S(136);
 
         // チャージ共通設定グループ（ショートカット・カフェイン共通）
-        AddToTab(0, CreateChild(
+        AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"チャージ操作（ショートカット・カフェイン共通）",
             BS_GROUPBOX, 0, gx, y, gw, S(106), 0, state.uiFont));
 
         iy = y + S(24);
-        AddToTab(0, CreateChild(hwnd, state.hInstance, L"STATIC", L"チャージ量(delta):", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
-        AddToTab(0, CreateChild(
+        AddToTab(kTabGeneral, CreateChild(hwnd, state.hInstance, L"STATIC", L"チャージ量(delta):", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
+        AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"EDIT", L"",
             ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP, WS_EX_CLIENTEDGE,
             fieldX, iy, S(64), S(23), kIdChargeThresholdEdit, state.uiFont));
-        AddToTab(0, CreateChild(
+        AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"スクロールで計測...",
             BS_PUSHBUTTON | WS_TABSTOP, 0,
             fieldX + S(72), iy - S(1), S(134), S(25), kIdChargeMeasureBtn, state.uiFont));
-        AddToTab(0, CreateChild(
+        AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"STATIC", L"（約 4.0 ノッチ相当）",
             SS_LEFT, 0, fieldX + S(212), iy + S(4), (gx + gw - S(12)) - (fieldX + S(212)), S(18), kIdChargeNotchLabel, state.helpFont));
 
         iy += S(32);
-        AddToTab(0, CreateChild(
+        AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
             L"発火後の連続発動を防止する（カーソルを外すまでロック）",
             BS_AUTOCHECKBOX | WS_TABSTOP, 0,
             ix, iy, gw - S(28), S(22), kIdChargePreventRepeatCheck, state.uiFont));
 
         iy += S(24);
-        AddToTab(0, CreateChild(
+        AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"STATIC",
             L"※ オフにすると発火後もカーソルを外さずに続けて再チャージ・連続発動できます。",
             SS_LEFT, 0, ix + S(18), iy, gw - S(44), S(18), 0, state.helpFont));
 
         y += S(114);
 
-        AddToTab(0, CreateChild(
+        AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"アクセントカラー（ドットインジケーター／発動演出の色）",
             BS_GROUPBOX, 0, gx, y, gw, S(82), 0, state.uiFont));
 
         iy = y + S(24);
-        AddToTab(0, CreateChild(hwnd, state.hInstance, L"STATIC", L"色の種類:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
+        AddToTab(kTabGeneral, CreateChild(hwnd, state.hInstance, L"STATIC", L"色の種類:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
         const int modeCbW = S(196);
-        HWND accentCb = AddToTab(0, CreateChild(
+        HWND accentCb = AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"COMBOBOX", L"",
             CBS_DROPDOWNLIST | WS_TABSTOP, 0,
             fieldX, iy, modeCbW, S(120), kIdAccentModeCombo, state.uiFont));
@@ -1608,27 +2507,27 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
 
         const int swatchX = fieldX + modeCbW + S(8);
         const int swatchW = S(34);
-        AddToTab(0, CreateChild(
+        AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"STATIC", L"",
             SS_OWNERDRAW | SS_NOTIFY, WS_EX_STATICEDGE,
             swatchX, iy, swatchW, S(23), kIdAccentSwatch, state.uiFont));
 
         const int hexX = swatchX + swatchW + S(8);
         const int hexW = (gx + gw - S(12)) - hexX;
-        AddToTab(0, CreateChild(
+        AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"STATIC", L"#0078D4 (標準)",
             SS_LEFT, 0,
             hexX, iy + S(4), hexW, S(18), kIdAccentHexLabel, state.helpFont));
 
         iy += S(28);
-        AddToTab(0, CreateChild(
+        AddToTab(kTabGeneral, CreateChild(
             hwnd, state.hInstance, L"STATIC",
             L"※ 横の色見本をクリックするとカラーチャートから自由に色を選べます。",
             SS_LEFT, 0, fieldX, iy, fieldW, S(18), 0, state.helpFont));
     }
 
     // ==========================================================================
-    // タブ 1: タイマー
+    // タブ 2: タイマー
     // ==========================================================================
     {
         int y = pageY;
@@ -1638,13 +2537,13 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         const int labelW = S(130);
         const int fieldX = ix + labelW + S(8);
 
-        AddToTab(1, CreateChild(
+        AddToTab(kTabTimer, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"タイマー設定",
             BS_GROUPBOX, 0, gx, y, gw, S(206), 0, state.uiFont));
 
         int iy = y + S(26);
-        AddToTab(1, CreateChild(hwnd, state.hInstance, L"STATIC", L"ホイール1目盛りの増減:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
-        HWND stepCombo = AddToTab(1, CreateChild(
+        AddToTab(kTabTimer, CreateChild(hwnd, state.hInstance, L"STATIC", L"ホイール1目盛りの増減:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
+        HWND stepCombo = AddToTab(kTabTimer, CreateChild(
             hwnd, state.hInstance, L"COMBOBOX", L"",
             CBS_DROPDOWNLIST | WS_TABSTOP, 0,
             fieldX, iy, S(120), S(120), kIdWheelStepCombo, state.uiFont));
@@ -1653,38 +2552,38 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         SendMessageW(stepCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"10分 刻み"));
 
         iy += S(32);
-        AddToTab(1, CreateChild(hwnd, state.hInstance, L"STATIC", L"タイマー既定時間:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
-        AddToTab(1, CreateChild(
+        AddToTab(kTabTimer, CreateChild(hwnd, state.hInstance, L"STATIC", L"タイマー既定時間:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
+        AddToTab(kTabTimer, CreateChild(
             hwnd, state.hInstance, L"EDIT", L"",
             ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP, WS_EX_CLIENTEDGE,
             fieldX, iy, S(76), S(23), kIdPomodoroMinutesEdit, state.uiFont));
-        AddToTab(1, CreateChild(
+        AddToTab(kTabTimer, CreateChild(
             hwnd, state.hInstance, L"STATIC", L"分（1〜180 / ダブルクリック開始時）",
             SS_LEFT, 0, fieldX + S(84), iy + S(4), S(240), S(18), 0, state.helpFont));
 
         iy += S(34);
-        AddToTab(1, CreateChild(
+        AddToTab(kTabTimer, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
             L"タイマー終了時に Windows 通知センターへ通知する",
             BS_AUTOCHECKBOX | WS_TABSTOP, 0,
             ix, iy, gw - S(28), S(22), kIdNotifyCheck, state.uiFont));
 
         iy += S(26);
-        AddToTab(1, CreateChild(
+        AddToTab(kTabTimer, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
             L"タイマー停止時に確認ダイアログを表示する",
             BS_AUTOCHECKBOX | WS_TABSTOP, 0,
             ix, iy, gw - S(28), S(22), kIdConfirmCancelCheck, state.uiFont));
 
         iy += S(26);
-        AddToTab(1, CreateChild(
+        AddToTab(kTabTimer, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
             L"コンテキストメニューに追加",
             BS_AUTOCHECKBOX | WS_TABSTOP, 0,
             ix, iy, gw - S(28), S(22), kIdMenuShowPomodoroCheck, state.uiFont));
 
         y += S(216);
-        AddToTab(1, CreateChild(
+        AddToTab(kTabTimer, CreateChild(
             hwnd, state.hInstance, L"STATIC",
             L"※ タイマー稼働中に割り当て方向へスクロールすると残り時間を確認でき、ダブルクリックで停止できます。\r\n"
             L"※ コンテキストメニューからの停止は確認ダイアログを出さずに実行されます。",
@@ -1692,7 +2591,7 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
     }
 
     // ==========================================================================
-    // タブ 2: 定型テキスト（パターン 1〜5 行・モノクロアイコン選択＋動的プレビュー）
+    // タブ 3: 定型テキスト（パターン 1〜5 行・モノクロアイコン選択＋動的プレビュー）
     // ==========================================================================
     {
         int iy = pageY;
@@ -1705,15 +2604,14 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         const int addX = textX + textW + gap;
         const int remX = addX + btnMiniW + gap;
 
-        AddToTab(2, CreateChild(hwnd, state.hInstance, L"STATIC", L"アイコン", SS_LEFT, 0, pageX, iy, iconW, S(16), 0, state.helpFont));
-        AddToTab(2, CreateChild(hwnd, state.hInstance, L"STATIC", L"定型文・日時パターン（改行は \\n / タグは {yyyy/mm/dd HH:nn} 等）", SS_LEFT, 0, textX, iy, textW + btnMiniW * 2, S(16), 0, state.helpFont));
+        AddToTab(kTabSnippet, CreateChild(hwnd, state.hInstance, L"STATIC", L"アイコン", SS_LEFT, 0, pageX, iy, iconW, S(16), 0, state.helpFont));
+        AddToTab(kTabSnippet, CreateChild(hwnd, state.hInstance, L"STATIC", L"定型文・日時パターン（改行は \\n / タグは {yyyy/mm/dd HH:nn} 等）", SS_LEFT, 0, textX, iy, textW + btnMiniW * 2, S(16), 0, state.helpFont));
         iy += S(18);
 
         state.snippetRowsTopY = iy;
         state.snippetRowStepY = S(28);
         state.snippetPreviewX = pageX;
         state.snippetPreviewW = pageW;
-        // 下部のチェックボックス 2 行と絶対に重ならないようプレビュー下端を確保
         state.snippetTabBottomY = pageBottom - S(62);
 
         for (int i = 0; i < kMaxSnippetSlots; ++i) {
@@ -1751,13 +2649,12 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
             SS_OWNERDRAW, WS_EX_STATICEDGE,
             pageX, iy, pageW, S(54), kIdSnippetPreview, state.uiFont);
 
-        // 他タブと統一し、オプション＆コンテキストメニュー追加チェックを下部へ配置
-        AddToTab(2, CreateChild(
+        AddToTab(kTabSnippet, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
             L"末尾から先頭へループする",
             BS_AUTOCHECKBOX | WS_TABSTOP, 0,
             pageX + S(4), pageBottom - S(54), pageW - S(8), S(22), kIdSnippetLoopCheck, state.uiFont));
-        AddToTab(2, CreateChild(
+        AddToTab(kTabSnippet, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
             L"コンテキストメニューに追加",
             BS_AUTOCHECKBOX | WS_TABSTOP, 0,
@@ -1765,7 +2662,7 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
     }
 
     // ==========================================================================
-    // タブ 3: ショートカット
+    // タブ 4: ショートカット
     // ==========================================================================
     {
         int y = pageY;
@@ -1775,20 +2672,19 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         const int labelW = S(104);
         const int fieldX = ix + labelW + S(8);
 
-        AddToTab(3, CreateChild(
+        AddToTab(kTabShortcut, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"ショートカットキー設定",
             BS_GROUPBOX, 0, gx, y, gw, S(126), 0, state.uiFont));
 
         int iy = y + S(28);
-        AddToTab(3, CreateChild(hwnd, state.hInstance, L"STATIC", L"ショートカット:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
-        HWND scCb = AddToTab(3, CreateChild(
+        AddToTab(kTabShortcut, CreateChild(hwnd, state.hInstance, L"STATIC", L"ショートカット:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
+        HWND scCb = AddToTab(kTabShortcut, CreateChild(
             hwnd, state.hInstance, L"COMBOBOX", L"",
             CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP, 0,
             fieldX, iy, S(204), S(160), kIdShortcutCombo, state.uiFont));
         for (const auto* sc : kShortcutPresets) {
             SendMessageW(scCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(sc));
         }
-        // 非フォーカス時に全選択の青い反転表示が残らないよう内部 EDIT の ES_NOHIDESEL を解除する
         if (scCb) {
             COMBOBOXINFO cbi{};
             cbi.cbSize = sizeof(cbi);
@@ -1801,26 +2697,26 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         }
 
         iy += S(28);
-        AddToTab(3, CreateChild(
+        AddToTab(kTabShortcut, CreateChild(
             hwnd, state.hInstance, L"STATIC", L"例: Win+Tab / Win+Shift+S / Ctrl+Shift+Esc（自由入力可）",
             SS_LEFT, 0, fieldX, iy, gw - S(28) - labelW - S(8), S(18), 0, state.helpFont));
 
         iy += S(30);
-        AddToTab(3, CreateChild(
+        AddToTab(kTabShortcut, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
             L"コンテキストメニューに追加",
             BS_AUTOCHECKBOX | WS_TABSTOP, 0,
             ix, iy, gw - S(28), S(22), kIdMenuShowShortcutCheck, state.uiFont));
 
         y += S(140);
-        AddToTab(3, CreateChild(
+        AddToTab(kTabShortcut, CreateChild(
             hwnd, state.hInstance, L"STATIC",
             L"※ ホイール操作時のチャージ量や連続発動防止の設定は「全般」タブで調整できます。",
             SS_LEFT, 0, pageX + S(4), y, pageW - S(8), S(32), 0, state.helpFont));
     }
 
     // ==========================================================================
-    // タブ 4: カフェイン
+    // タブ 5: カフェイン
     // ==========================================================================
     {
         int y = pageY;
@@ -1830,13 +2726,13 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         const int labelW = S(116);
         const int fieldX = ix + labelW + S(8);
 
-        AddToTab(4, CreateChild(
+        AddToTab(kTabCaffeine, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"カフェイン（スリープ／画面消灯抑止）",
             BS_GROUPBOX, 0, gx, y, gw, S(132), 0, state.uiFont));
 
         int iy = y + S(28);
-        AddToTab(4, CreateChild(hwnd, state.hInstance, L"STATIC", L"最大有効時間:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
-        HWND cafCb = AddToTab(4, CreateChild(
+        AddToTab(kTabCaffeine, CreateChild(hwnd, state.hInstance, L"STATIC", L"最大有効時間:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
+        HWND cafCb = AddToTab(kTabCaffeine, CreateChild(
             hwnd, state.hInstance, L"COMBOBOX", L"",
             CBS_DROPDOWNLIST | WS_TABSTOP, 0,
             fieldX, iy, S(156), S(180), kIdCaffeineMaxCombo, state.uiFont));
@@ -1845,20 +2741,20 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         }
 
         iy += S(28);
-        AddToTab(4, CreateChild(
+        AddToTab(kTabCaffeine, CreateChild(
             hwnd, state.hInstance, L"STATIC",
             L"※ 設定した時間を過ぎると自動でカフェインを解除します（切り忘れ防止）。",
             SS_LEFT, 0, fieldX, iy, gw - S(28) - labelW - S(8), S(18), 0, state.helpFont));
 
         iy += S(30);
-        AddToTab(4, CreateChild(
+        AddToTab(kTabCaffeine, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
             L"コンテキストメニューに追加",
             BS_AUTOCHECKBOX | WS_TABSTOP, 0,
             ix, iy, gw - S(28), S(22), kIdMenuShowCaffeineCheck, state.uiFont));
 
         y += S(146);
-        AddToTab(4, CreateChild(
+        AddToTab(kTabCaffeine, CreateChild(
             hwnd, state.hInstance, L"STATIC",
             L"・有効中は時計の左側にオレンジ色の小さな円形ドットを常時表示します。\r\n"
             L"・有効中に時計へカーソルを乗せると、ツールチップに抑止ステータスと残り時間を表示します。\r\n"
@@ -1867,7 +2763,7 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
     }
 
     // ==========================================================================
-    // タブ 5: スポイト（カラーパレット 5 色）
+    // タブ 6: スポイト（カラーパレット 5 色）
     // ==========================================================================
     {
         int y = pageY;
@@ -1875,7 +2771,7 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         const int gw = pageW;
         const int ix = gx + S(14);
 
-        AddToTab(5, CreateChild(
+        AddToTab(kTabEyedropper, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"カラーパレット（5色・丸をクリックして色を変更）",
             BS_GROUPBOX, 0, gx, y, gw, S(138), 0, state.uiFont));
 
@@ -1893,22 +2789,22 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
             const int orbX = cellX + (colW - orbSz) / 2;
             const int btnX = cellX + (colW - btnW) / 2;
 
-            AddToTab(5, CreateChild(
+            AddToTab(kTabEyedropper, CreateChild(
                 hwnd, state.hInstance, L"STATIC", L"",
                 SS_OWNERDRAW | SS_NOTIFY, 0,
                 orbX, orbY, orbSz, orbSz, kIdPaletteSwatchBase + i, state.uiFont));
 
-            AddToTab(5, CreateChild(
+            AddToTab(kTabEyedropper, CreateChild(
                 hwnd, state.hInstance, L"STATIC", L"未登録",
                 SS_CENTER, 0,
                 cellX, hexY, colW, S(16), kIdPaletteHexBase + i, state.helpFont));
 
-            AddToTab(5, CreateChild(
+            AddToTab(kTabEyedropper, CreateChild(
                 hwnd, state.hInstance, L"BUTTON", L"コピー",
                 BS_PUSHBUTTON | WS_TABSTOP, 0,
                 btnX, copyY, btnW, S(21), kIdPaletteCopyBase + i, state.helpFont));
 
-            AddToTab(5, CreateChild(
+            AddToTab(kTabEyedropper, CreateChild(
                 hwnd, state.hInstance, L"BUTTON", L"クリア",
                 BS_PUSHBUTTON | WS_TABSTOP, 0,
                 btnX, clrY, btnW, S(21), kIdPaletteClearBase + i, state.helpFont));
@@ -1916,36 +2812,133 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
 
         y += S(146);
 
-        AddToTab(5, CreateChild(
+        AddToTab(kTabEyedropper, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
             L"色を取得したときに自動でクリップボードへコピーする",
             BS_AUTOCHECKBOX | WS_TABSTOP, 0,
             pageX + S(4), y, pageW - S(118), S(22), kIdEyedropperAutoCopyCheck, state.uiFont));
-        AddToTab(5, CreateChild(
+        AddToTab(kTabEyedropper, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"すべてクリア",
             BS_PUSHBUTTON | WS_TABSTOP, 0,
             pageX + pageW - S(104), y - S(1), S(104), S(24), kIdPaletteClearAllBtn, state.uiFont));
 
         y += S(26);
-        AddToTab(5, CreateChild(
+        AddToTab(kTabEyedropper, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
             L"末尾から先頭へループする",
             BS_AUTOCHECKBOX | WS_TABSTOP, 0,
             pageX + S(4), y, pageW - S(8), S(22), kIdEyedropperLoopCheck, state.uiFont));
 
         y += S(26);
-        AddToTab(5, CreateChild(
+        AddToTab(kTabEyedropper, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
             L"コンテキストメニューに追加",
             BS_AUTOCHECKBOX | WS_TABSTOP, 0,
             pageX + S(4), y, pageW - S(8), S(22), kIdMenuShowEyedropperCheck, state.uiFont));
 
         y += S(28);
-        AddToTab(5, CreateChild(
+        AddToTab(kTabEyedropper, CreateChild(
             hwnd, state.hInstance, L"STATIC",
             L"※ スポイト方向へスクロールすると自動で抽出モードになり、ホイールでパレット 1〜5 を切替できます。\r\n"
             L"※ 画面クリックで選択中パレットへ上書き、時計クリックで既存色をコピーします（右クリック/Esc/逆戻しで中止）。",
             SS_LEFT, 0, pageX + S(4), y, pageW - S(8), S(40), 0, state.helpFont));
+    }
+
+    // ==========================================================================
+    // タブ 7: UClock について（バージョン情報・アップデート確認・設定ファイル）
+    // ==========================================================================
+    {
+        int y = pageY;
+        const int gx = pageX;
+        const int gw = pageW;
+        const int ix = gx + S(16);
+
+        // 1. アプリ情報ヘッダー（GitHub リンクテキストを内蔵）
+        AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"BUTTON", L"アプリケーション情報",
+            BS_GROUPBOX, 0, gx, y, gw, S(128), 0, state.uiFont));
+
+        const int iconSz = S(48);
+        AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"STATIC", L"",
+            SS_OWNERDRAW, 0,
+            ix, y + S(36), iconSz, iconSz, kIdAboutIconBox, state.uiFont));
+
+        const int infoX = ix + iconSz + S(16);
+        const int infoW = (gx + gw - S(16)) - infoX;
+        const std::wstring titleVer = std::wstring(L"UClock  v") + kAppVersion;
+        AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"STATIC", titleVer.c_str(),
+            SS_LEFT | SS_NOPREFIX, 0,
+            infoX, y + S(22), infoW, S(26), kIdAboutTitleLabel,
+            state.aboutTitleFont ? state.aboutTitleFont : state.uiFont));
+        AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"STATIC",
+            L"Windows 11 タスクバー時計カスタマイズ ＆ クイックアクションツール",
+            SS_LEFT | SS_NOPREFIX, 0,
+            infoX, y + S(50), infoW, S(20), 0, state.uiFont));
+        AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"STATIC",
+            L"\u00A9 2026 chiroru  |  MIT License  |  ポータブル動作（レジストリ書き込みなし）",
+            SS_LEFT | SS_NOPREFIX, 0,
+            infoX, y + S(74), infoW, S(18), 0, state.helpFont));
+        const std::wstring ghLinkText = std::wstring(L"GitHub: ") + kRepoUrl;
+        AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"STATIC", ghLinkText.c_str(),
+            SS_LEFT | SS_NOTIFY | SS_NOPREFIX, 0,
+            infoX, y + S(98), infoW, S(18), kIdAboutOpenGitHubBtn,
+            state.aboutLinkFont ? state.aboutLinkFont : state.helpFont));
+
+        y += S(140);
+
+        // 2. アップデート確認グループ
+        AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"BUTTON", L"アップデート確認（GitHub Releases）",
+            BS_GROUPBOX, 0, gx, y, gw, S(136), 0, state.uiFont));
+
+        int iy = y + S(28);
+        const int uBtnH = S(28);
+        AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"BUTTON", L"最新版を確認",
+            BS_PUSHBUTTON | WS_TABSTOP, 0,
+            ix, iy, S(124), uBtnH, kIdAboutCheckUpdateBtn, state.uiFont));
+        HWND dlBtn = AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"BUTTON", L"最新版を DL...",
+            BS_PUSHBUTTON | WS_TABSTOP, 0,
+            ix + S(134), iy, S(128), uBtnH, kIdAboutDownloadBtn, state.uiFont));
+        if (dlBtn) {
+            EnableWindow(dlBtn, FALSE);
+        }
+        AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"BUTTON", L"リリースページを開く",
+            BS_PUSHBUTTON | WS_TABSTOP, 0,
+            ix + S(272), iy, S(148), uBtnH, kIdAboutOpenReleaseBtn, state.uiFont));
+
+        iy += S(38);
+        AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"STATIC",
+            L"「最新版を確認」を押すと、GitHub の最新リリースを確認します。\r\n（自動通信は行わず、ボタンを押したときだけ確認します）",
+            SS_LEFT | SS_NOPREFIX, 0,
+            ix, iy, gw - S(32), S(54), kIdAboutStatusText, state.helpFont));
+
+        y += S(148);
+
+        // 3. 設定ファイルグループ
+        AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"BUTTON", L"設定ファイル",
+            BS_GROUPBOX, 0, gx, y, gw, S(94), 0, state.uiFont));
+
+        iy = y + S(28);
+        AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"BUTTON", L"設定ファイル (uclock.ini) を開く",
+            BS_PUSHBUTTON | WS_TABSTOP, 0,
+            ix, iy, S(214), uBtnH, kIdAboutOpenIniBtn, state.uiFont));
+        iy += S(34);
+        AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"STATIC",
+            L"※ 詳細設定の編集やバックアップ用に uclock.ini を既定のエディタで開きます。",
+            SS_LEFT | SS_NOPREFIX, 0,
+            ix, iy, gw - S(32), S(18), 0, state.helpFont));
     }
 
     // ==========================================================================
@@ -2027,6 +3020,92 @@ void OpenPaletteSlotColorPicker(HWND hwnd, QuickActionState& state, int slotIdx)
     }
 }
 
+void StartUpdateCheckAsync(HWND hwnd, QuickActionState& state) {
+    bool expected = false;
+    if (!state.updateTaskRunning.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    if (state.updateWorkerThread.joinable()) {
+        state.updateWorkerThread.join();
+    }
+    state.updateCancelFlag.store(false);
+
+    if (HWND chkBtn = GetDlgItem(hwnd, kIdAboutCheckUpdateBtn)) EnableWindow(chkBtn, FALSE);
+    if (HWND dlBtn = GetDlgItem(hwnd, kIdAboutDownloadBtn)) EnableWindow(dlBtn, FALSE);
+    SetWindowTextW(GetDlgItem(hwnd, kIdAboutStatusText), L"GitHub で最新リリースを確認中...");
+
+    state.updateWorkerThread = std::thread([hwnd, &state]() {
+        UpdateCheckResult res = CheckLatestReleaseSync(kAppVersion);
+        {
+            std::lock_guard<std::mutex> lock(state.updateMutex);
+            state.latestUpdateResult = std::move(res);
+        }
+        state.updateTaskRunning.store(false);
+        if (!state.updateCancelFlag.load() && IsWindow(hwnd)) {
+            PostMessageW(hwnd, kMsgUpdateCheckDone, 0, 0);
+        }
+    });
+}
+
+void StartUpdateDownloadAsync(HWND hwnd, QuickActionState& state, const std::wstring& destPath) {
+    std::wstring dlUrl;
+    {
+        std::lock_guard<std::mutex> lock(state.updateMutex);
+        dlUrl = state.latestUpdateResult.assetDownloadUrl;
+    }
+    if (dlUrl.empty()) {
+        return;
+    }
+
+    bool expected = false;
+    if (!state.updateTaskRunning.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    if (state.updateWorkerThread.joinable()) {
+        state.updateWorkerThread.join();
+    }
+    state.updateCancelFlag.store(false);
+
+    if (HWND chkBtn = GetDlgItem(hwnd, kIdAboutCheckUpdateBtn)) EnableWindow(chkBtn, FALSE);
+    if (HWND dlBtn = GetDlgItem(hwnd, kIdAboutDownloadBtn)) EnableWindow(dlBtn, FALSE);
+    SetWindowTextW(GetDlgItem(hwnd, kIdAboutStatusText), L"最新版をダウンロード中... 0%");
+
+    state.updateWorkerThread = std::thread([hwnd, &state, dlUrl, destPath]() {
+        std::wstring err;
+        const bool ok = DownloadFileWithProgressSync(
+            dlUrl,
+            destPath,
+            state.updateCancelFlag,
+            [hwnd, &state](int percent, uint64_t receivedBytes, uint64_t /*totalBytes*/) {
+                std::wstring txt;
+                if (percent >= 0) {
+                    txt = L"最新版をダウンロード中... " + std::to_wstring(percent) + L"%";
+                } else {
+                    const uint64_t kb = receivedBytes / 1024;
+                    txt = L"最新版をダウンロード中... (" + std::to_wstring(kb) + L" KB)";
+                }
+                {
+                    std::lock_guard<std::mutex> lock(state.updateMutex);
+                    state.downloadProgressText = std::move(txt);
+                }
+                if (!state.updateCancelFlag.load() && IsWindow(hwnd)) {
+                    PostMessageW(hwnd, kMsgDownloadProgress, 0, 0);
+                }
+            },
+            err);
+        {
+            std::lock_guard<std::mutex> lock(state.updateMutex);
+            state.downloadSucceeded = ok;
+            state.downloadDestPath = destPath;
+            state.downloadErrorText = std::move(err);
+        }
+        state.updateTaskRunning.store(false);
+        if (!state.updateCancelFlag.load() && IsWindow(hwnd)) {
+            PostMessageW(hwnd, kMsgDownloadDone, 0, 0);
+        }
+    });
+}
+
 LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* state = reinterpret_cast<QuickActionState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
@@ -2040,7 +3119,7 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (state->dpi == 0) state->dpi = 96;
         state->cachedSystemAccent = GetWindowsAccentColorRef();
 
-        RECT rc{ 0, 0, state->Scale(734), state->Scale(460) };
+        RECT rc{ 0, 0, state->Scale(734), state->Scale(576) };
         const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
         const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
         AdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, state->dpi);
@@ -2106,6 +3185,86 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
 
+    case kMsgSwitchTab:
+        if (state) {
+            SwitchActiveTab(hwnd, *state, static_cast<int>(wParam), true);
+        }
+        return 0;
+
+    case kMsgUpdateCheckDone:
+        if (state) {
+            UpdateCheckResult res;
+            {
+                std::lock_guard<std::mutex> lock(state->updateMutex);
+                res = state->latestUpdateResult;
+            }
+            if (HWND chkBtn = GetDlgItem(hwnd, kIdAboutCheckUpdateBtn)) EnableWindow(chkBtn, TRUE);
+            const bool canDirectDl = (res.success && res.hasUpdate && !res.assetDownloadUrl.empty());
+            if (HWND dlBtn = GetDlgItem(hwnd, kIdAboutDownloadBtn)) EnableWindow(dlBtn, canDirectDl ? TRUE : FALSE);
+
+            std::wstring statusMsg;
+            if (!res.success) {
+                statusMsg = res.errorMessage.empty() ? L"最新版の取得に失敗しました。" : res.errorMessage;
+            } else if (res.hasUpdate) {
+                statusMsg = L"新しいバージョン（" + res.latestTag + L"）が公開されています！\r\n"
+                            L"「最新版を DL...」から ZIP を直接保存するか、リリースページから確認できます。";
+            } else {
+                statusMsg = L"最新バージョン（v" + std::wstring(kAppVersion) + L"）をお使いです。";
+            }
+            SetWindowTextW(GetDlgItem(hwnd, kIdAboutStatusText), statusMsg.c_str());
+        }
+        return 0;
+
+    case kMsgDownloadProgress:
+        if (state) {
+            std::wstring txt;
+            {
+                std::lock_guard<std::mutex> lock(state->updateMutex);
+                txt = state->downloadProgressText;
+            }
+            SetWindowTextW(GetDlgItem(hwnd, kIdAboutStatusText), txt.c_str());
+        }
+        return 0;
+
+    case kMsgDownloadDone:
+        if (state) {
+            bool ok = false;
+            std::wstring destPath;
+            std::wstring err;
+            bool canRetryDl = false;
+            {
+                std::lock_guard<std::mutex> lock(state->updateMutex);
+                ok = state->downloadSucceeded;
+                destPath = state->downloadDestPath;
+                err = state->downloadErrorText;
+                canRetryDl = (state->latestUpdateResult.success &&
+                              state->latestUpdateResult.hasUpdate &&
+                              !state->latestUpdateResult.assetDownloadUrl.empty());
+            }
+            if (HWND chkBtn = GetDlgItem(hwnd, kIdAboutCheckUpdateBtn)) EnableWindow(chkBtn, TRUE);
+            if (HWND dlBtn = GetDlgItem(hwnd, kIdAboutDownloadBtn)) EnableWindow(dlBtn, canRetryDl ? TRUE : FALSE);
+
+            if (ok) {
+                SetWindowTextW(
+                    GetDlgItem(hwnd, kIdAboutStatusText),
+                    (L"保存が完了しました:\r\n" + destPath).c_str());
+                const int ans = MessageBoxW(
+                    hwnd,
+                    (L"最新版のダウンロードが完了しました。\n保存先フォルダを開きますか？\n\n" + destPath).c_str(),
+                    L"UClock - ダウンロード完了",
+                    MB_YESNO | MB_ICONINFORMATION);
+                if (ans == IDYES) {
+                    const std::wstring arg = L"/select,\"" + destPath + L"\"";
+                    ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+                }
+            } else {
+                SetWindowTextW(
+                    GetDlgItem(hwnd, kIdAboutStatusText),
+                    (err.empty() ? L"ダウンロードに失敗しました。" : err).c_str());
+            }
+        }
+        return 0;
+
     case kMsgPaneFinishTransition:
         if (state && state->paneFading) {
             FinishRightPaneTransition(hwnd, *state);
@@ -2137,9 +3296,15 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
 
     case WM_TIMER:
-        if (state && wParam == kSnippetPreviewTimerId && state->activeTab == 2) {
-            UpdateSnippetPreview(hwnd, *state);
-            return 0;
+        if (state && wParam == kSnippetPreviewTimerId) {
+            if (state->activeTab == kTabClockFormat) {
+                UpdateClockPreviewText(hwnd, *state);
+                return 0;
+            }
+            if (state->activeTab == kTabSnippet) {
+                UpdateSnippetPreview(hwnd, *state);
+                return 0;
+            }
         }
         if (state && wParam == kPaletteCopyFeedbackTimerId) {
             KillTimer(hwnd, kPaletteCopyFeedbackTimerId);
@@ -2162,9 +3327,121 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
 
+    case WM_MEASUREITEM: {
+        auto* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+        if (mis && mis->CtlID == kIdFontFamilyCombo) {
+            UINT dpi = state ? state->dpi : GetDpiForWindow(hwnd);
+            if (dpi == 0) dpi = 96;
+            mis->itemHeight = state
+                ? static_cast<UINT>(state->Scale(24))
+                : static_cast<UINT>(MulDiv(24, static_cast<int>(dpi) * 115, 96 * 100));
+            return TRUE;
+        }
+        break;
+    }
+
     case WM_DRAWITEM: {
         auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
         if (!state || !dis) break;
+
+        // タブ 0: 時計の書式リアルタイムプレビュー
+        if (dis->CtlID == kIdClockPreviewText) {
+            const int w = dis->rcItem.right - dis->rcItem.left;
+            const int h = dis->rcItem.bottom - dis->rcItem.top;
+            if (w > 0 && h > 0) {
+                HDC memDc = CreateCompatibleDC(dis->hDC);
+                HBITMAP memBmp = CreateCompatibleBitmap(dis->hDC, w, h);
+                if (memDc && memBmp) {
+                    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+                    RECT localRc{ 0, 0, w, h };
+                    FillRect(memDc, &localRc, state->previewBgBrush);
+
+                    HFONT font = state->clockPreviewFont ? state->clockPreviewFont : state->uiFont;
+                    HGDIOBJ oldFont = SelectObject(memDc, font);
+                    SetTextColor(memDc, RGB(255, 255, 255));
+                    SetBkMode(memDc, TRANSPARENT);
+
+                    RECT calcRc = localRc;
+                    const int textH = DrawTextW(
+                        memDc,
+                        state->clockPreviewText.c_str(),
+                        static_cast<int>(state->clockPreviewText.size()),
+                        &calcRc,
+                        DT_CENTER | DT_NOPREFIX | DT_CALCRECT);
+
+                    RECT drawRc = localRc;
+                    drawRc.top = (h - textH) / 2;
+                    drawRc.bottom = drawRc.top + textH;
+                    DrawTextW(
+                        memDc,
+                        state->clockPreviewText.c_str(),
+                        static_cast<int>(state->clockPreviewText.size()),
+                        &drawRc,
+                        DT_CENTER | DT_NOPREFIX);
+
+                    SelectObject(memDc, oldFont);
+                    BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, w, h, memDc, 0, 0, SRCCOPY);
+                    SelectObject(memDc, oldBmp);
+                }
+                if (memBmp) DeleteObject(memBmp);
+                if (memDc) DeleteDC(memDc);
+            }
+            return TRUE;
+        }
+
+        // タブ 0: フォント選択ドロップダウン（各書体でオーナードロー表示）
+        if (dis->CtlID == kIdFontFamilyCombo) {
+            if (dis->itemID == static_cast<UINT>(-1)) {
+                return TRUE;
+            }
+            const bool isSelected = (dis->itemState & ODS_SELECTED) != 0;
+            const COLORREF bgColor = GetSysColor(isSelected ? COLOR_HIGHLIGHT : COLOR_WINDOW);
+            const COLORREF textColor = GetSysColor(isSelected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT);
+
+            HBRUSH bgBrush = CreateSolidBrush(bgColor);
+            FillRect(dis->hDC, &dis->rcItem, bgBrush);
+            DeleteObject(bgBrush);
+
+            if (dis->itemID < state->fontEntries.size()) {
+                const FontEntry& entry = state->fontEntries[dis->itemID];
+                const std::wstring displayText =
+                    entry.name.empty() ? L"（標準フォントを維持）" : entry.name;
+                HFONT itemFont = (entry.name.empty() || entry.isSymbol)
+                    ? state->uiFont
+                    : GetOrCreateComboItemFont(*state, entry.name);
+
+                HGDIOBJ oldFont = SelectObject(dis->hDC, itemFont);
+                SetTextColor(dis->hDC, textColor);
+                SetBkMode(dis->hDC, TRANSPARENT);
+
+                RECT textRect = dis->rcItem;
+                textRect.left += state->Scale(5);
+                textRect.right -= state->Scale(4);
+                DrawTextW(
+                    dis->hDC,
+                    displayText.c_str(),
+                    static_cast<int>(displayText.size()),
+                    &textRect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                SelectObject(dis->hDC, oldFont);
+            }
+
+            if ((dis->itemState & ODS_FOCUS) != 0) {
+                DrawFocusRect(dis->hDC, &dis->rcItem);
+            }
+            return TRUE;
+        }
+
+        // タブ 7: UClock についてのアプリアイコン描画
+        if (dis->CtlID == kIdAboutIconBox) {
+            FillRect(dis->hDC, &dis->rcItem, state->tabPageBgBrush);
+            if (state->aboutBigIcon) {
+                const int w = dis->rcItem.right - dis->rcItem.left;
+                const int h = dis->rcItem.bottom - dis->rcItem.top;
+                DrawIconEx(dis->hDC, dis->rcItem.left, dis->rcItem.top, state->aboutBigIcon, w, h, 0, nullptr, DI_NORMAL);
+            }
+            return TRUE;
+        }
 
         // 絵の具パレット丸色見本（スロット 1〜5）
         if (dis->CtlID >= static_cast<UINT>(kIdPaletteSwatchBase) &&
@@ -2315,6 +3592,12 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
             }
             const int ctrlId = GetDlgCtrlID(ctrl);
+            if (ctrlId == kIdAboutOpenGitHubBtn) {
+                SetTextColor(hdc, RGB(0, 102, 204));
+                SetBkMode(hdc, TRANSPARENT);
+                SetBkColor(hdc, state->tabPageBgColor);
+                return reinterpret_cast<LRESULT>(state->tabPageBgBrush);
+            }
             if (ctrlId == kIdResetBtn || ctrlId == kIdApplyBtn || ctrlId == IDOK || ctrlId == IDCANCEL) {
                 SetBkMode(hdc, TRANSPARENT);
                 return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
@@ -2325,6 +3608,13 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         break;
     }
+
+    case WM_SETCURSOR:
+        if (reinterpret_cast<HWND>(wParam) == GetDlgItem(hwnd, kIdAboutOpenGitHubBtn)) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
 
     case WM_COMMAND: {
         if (!state) break;
@@ -2346,8 +3636,53 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
         if (id == kIdResetBtn && code == BN_CLICKED) {
-            UClockConfig defCfg;
-            PopulateFromConfig(hwnd, *state, defCfg);
+            if (state->activeTab >= 0 && state->activeTab < kTabCount && state->activeTab != kTabAbout) {
+                const std::wstring tabLabel = kNavItems[state->activeTab].label;
+                const std::wstring confirmMsg = L"「" + tabLabel + L"」設定を初期化しますか？";
+                const int ans = MessageBoxW(
+                    hwnd,
+                    confirmMsg.c_str(),
+                    L"UClock - 設定の初期化",
+                    MB_YESNO | MB_ICONQUESTION);
+                if (ans == IDYES) {
+                    ResetActiveTabToDefaults(hwnd, *state);
+                }
+            }
+            return 0;
+        }
+        if (id == kIdAboutCheckUpdateBtn && code == BN_CLICKED) {
+            StartUpdateCheckAsync(hwnd, *state);
+            return 0;
+        }
+        if (id == kIdAboutDownloadBtn && code == BN_CLICKED) {
+            std::wstring assetName;
+            {
+                std::lock_guard<std::mutex> lock(state->updateMutex);
+                assetName = state->latestUpdateResult.assetName;
+            }
+            std::wstring destPath;
+            if (PromptSaveZipPath(hwnd, assetName, destPath)) {
+                StartUpdateDownloadAsync(hwnd, *state, destPath);
+            }
+            return 0;
+        }
+        if (id == kIdAboutOpenReleaseBtn && code == BN_CLICKED) {
+            std::wstring url = kReleasesUrl;
+            {
+                std::lock_guard<std::mutex> lock(state->updateMutex);
+                if (!state->latestUpdateResult.releaseUrl.empty()) {
+                    url = state->latestUpdateResult.releaseUrl;
+                }
+            }
+            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
+        if (id == kIdAboutOpenGitHubBtn && (code == STN_CLICKED || code == BN_CLICKED)) {
+            ShellExecuteW(nullptr, L"open", kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
+        if (id == kIdAboutOpenIniBtn && code == BN_CLICKED) {
+            ShellExecuteW(nullptr, L"open", state->iniPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             return 0;
         }
         if (id == kIdAccentSwatch && code == STN_CLICKED) {
@@ -2437,6 +3772,33 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
 
+        // タブ 0: 時計の書式変更イベント
+        if (id == kIdClockPresetCombo && code == CBN_SELCHANGE) {
+            HWND presetCombo = GetDlgItem(hwnd, kIdClockPresetCombo);
+            const LRESULT sel = SendMessageW(presetCombo, CB_GETCURSEL, 0, 0);
+            if (sel > 0 && sel < static_cast<LRESULT>(std::size(kClockPresets))) {
+                state->suppressChangeEvents = true;
+                SetWindowTextW(GetDlgItem(hwnd, kIdClockPatternEdit), kClockPresets[sel].pattern);
+                const bool isEn = (_wcsicmp(kClockPresets[sel].locale, L"en") == 0);
+                SendMessageW(GetDlgItem(hwnd, kIdClockLocaleCombo), CB_SETCURSEL, isEn ? 1 : 0, 0);
+                state->suppressChangeEvents = false;
+                UpdateClockPreviewText(hwnd, *state);
+            }
+            return 0;
+        }
+        if ((id == kIdClockPatternEdit && code == EN_CHANGE) ||
+            (id == kIdClockLocaleCombo && code == CBN_SELCHANGE)) {
+            UpdateClockPreviewText(hwnd, *state);
+            return 0;
+        }
+        if ((id == kIdFontFamilyCombo && code == CBN_SELCHANGE) ||
+            (id == kIdClockFontSizeEdit && code == EN_CHANGE) ||
+            (id == kIdClockFontWeightCombo && code == CBN_SELCHANGE)) {
+            RebuildClockPreviewFont(hwnd, *state);
+            UpdateClockPreviewText(hwnd, *state, true);
+            return 0;
+        }
+
         if (id == kIdAccentModeCombo && code == CBN_SELCHANGE) {
             UpdateAccentUi(hwnd, *state);
             return 0;
@@ -2472,6 +3834,7 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (state) {
             state->nav.animating = false;
             state->paneFading = false;
+            state->StopUpdateWorker();
         }
         {
             std::lock_guard<std::mutex> lock(g_qaWindowMutex);
@@ -2492,7 +3855,8 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 void RunQuickActionUiThread(
     HINSTANCE hInstance,
     std::wstring iniPath,
-    std::function<void()> onConfigSaved) {
+    std::function<void()> onConfigSaved,
+    int initialTab) {
     INITCOMMONCONTROLSEX icc{};
     icc.dwSize = sizeof(icc);
     icc.dwICC = ICC_STANDARD_CLASSES;
@@ -2537,13 +3901,14 @@ void RunQuickActionUiThread(
     state->hInstance = hInstance;
     state->iniPath = std::move(iniPath);
     state->onConfigSaved = std::move(onConfigSaved);
+    state->activeTab = std::clamp(initialTab, 0, kTabCount - 1);
 
     HWND hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_COMPOSITED,
         kQuickActionWndClass,
-        L"UClock - クイックアクションの設定",
+        L"UClock - 設定",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 734, 460,
+        CW_USEDEFAULT, CW_USEDEFAULT, 734, 576,
         nullptr,
         nullptr,
         hInstance,
@@ -2615,12 +3980,15 @@ void RunQuickActionUiThread(
 void QuickActionWindow::OpenOrActivate(
     HINSTANCE hInstance,
     const std::wstring& iniPath,
-    std::function<void()> onConfigSaved) {
+    std::function<void()> onConfigSaved,
+    int initialTab) {
     std::lock_guard<std::mutex> lock(g_qaWindowMutex);
 
+    const int clampedTab = std::clamp(initialTab, 0, kTabCount - 1);
     if (g_qaActiveHwnd && IsWindow(g_qaActiveHwnd)) {
         ShowWindow(g_qaActiveHwnd, SW_RESTORE);
         SetForegroundWindow(g_qaActiveHwnd);
+        PostMessageW(g_qaActiveHwnd, kMsgSwitchTab, static_cast<WPARAM>(clampedTab), 0);
         return;
     }
 
@@ -2632,7 +4000,8 @@ void QuickActionWindow::OpenOrActivate(
         RunQuickActionUiThread,
         hInstance,
         iniPath,
-        std::move(onConfigSaved));
+        std::move(onConfigSaved),
+        clampedTab);
 }
 
 void QuickActionWindow::NotifyPaletteUpdated() {
