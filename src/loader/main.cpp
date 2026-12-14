@@ -16,10 +16,12 @@
 #include <objbase.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -96,6 +98,10 @@ uclock::ipc::SharedActionState ReadSharedActionState(HANDLE hMap) {
         st.searchElementName[std::size(st.searchElementName) - 1] = L'\0';
         st.searchElementType[std::size(st.searchElementType) - 1] = L'\0';
         st.searchSampleText[std::size(st.searchSampleText) - 1] = L'\0';
+        for (int i = 0; i < uclock::ipc::kMaxTrackedPinnedWindows; ++i) {
+            st.pinnedTitles[i][std::size(st.pinnedTitles[i]) - 1] = L'\0';
+        }
+        st.appBaseDir[std::size(st.appBaseDir) - 1] = L'\0';
         UnmapViewOfFile(view);
     }
     return st;
@@ -264,6 +270,130 @@ bool HasCommandLineFlag(const wchar_t* flag) {
     return found;
 }
 
+// 実行ファイル／DLL の埋め込みバージョン情報（major.minor.patch）を読み取る
+bool ReadFileVersionTriplet(const std::wstring& filePath, std::array<uint16_t, 3>& outVer) {
+    DWORD dummy = 0;
+    const DWORD infoSize = GetFileVersionInfoSizeW(filePath.c_str(), &dummy);
+    if (infoSize == 0) {
+        return false;
+    }
+    std::vector<BYTE> buf(infoSize);
+    if (!GetFileVersionInfoW(filePath.c_str(), 0, infoSize, buf.data())) {
+        return false;
+    }
+    VS_FIXEDFILEINFO* ffi = nullptr;
+    UINT ffiLen = 0;
+    if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<LPVOID*>(&ffi), &ffiLen) ||
+        !ffi || ffiLen < sizeof(VS_FIXEDFILEINFO)) {
+        return false;
+    }
+    outVer[0] = HIWORD(ffi->dwFileVersionMS);
+    outVer[1] = LOWORD(ffi->dwFileVersionMS);
+    outVer[2] = HIWORD(ffi->dwFileVersionLS);
+    return true;
+}
+
+std::wstring FormatVersionTriplet(const std::array<uint16_t, 3>& v) {
+    return std::to_wstring(v[0]) + L"." + std::to_wstring(v[1]) + L"." + std::to_wstring(v[2]);
+}
+
+std::wstring GetCurrentModulePath(HINSTANCE hInstance) {
+    std::vector<wchar_t> buf(MAX_PATH, L'\0');
+    DWORD len = GetModuleFileNameW(hInstance, buf.data(), static_cast<DWORD>(buf.size()));
+    while (len == buf.size() && buf.size() < 32768) {
+        buf.resize(buf.size() * 2, L'\0');
+        len = GetModuleFileNameW(hInstance, buf.data(), static_cast<DWORD>(buf.size()));
+    }
+    return std::wstring(buf.data(), len);
+}
+
+// 本体フォルダの UClockCore.dll をロックさせないよう %TEMP%\UClock\ へシャドウコピーしてパスを返す
+// 併せて、過去のロック解除済み一時 DLL を自動で掃除する
+std::wstring PrepareShadowCoreDll(const std::wstring& srcDllPath) {
+    WIN32_FILE_ATTRIBUTE_DATA srcAttr{};
+    if (!GetFileAttributesExW(srcDllPath.c_str(), GetFileExInfoStandard, &srcAttr)) {
+        return srcDllPath;
+    }
+
+    // サイズと更新日時から FNV-1a 64bit 指紋を生成（同一バイナリなら既存コピーを再利用）
+    uint64_t hash = 14695981039346656037ULL;
+    auto mix32 = [&hash](DWORD v) {
+        for (int i = 0; i < 4; ++i) {
+            hash ^= static_cast<uint64_t>((v >> (i * 8)) & 0xFFu);
+            hash *= 1099511628211ULL;
+        }
+    };
+    mix32(srcAttr.nFileSizeLow);
+    mix32(srcAttr.nFileSizeHigh);
+    mix32(srcAttr.ftLastWriteTime.dwLowDateTime);
+    mix32(srcAttr.ftLastWriteTime.dwHighDateTime);
+
+    wchar_t tempRoot[MAX_PATH]{};
+    const DWORD tempLen = GetTempPathW(static_cast<DWORD>(std::size(tempRoot)), tempRoot);
+    if (tempLen == 0 || tempLen >= std::size(tempRoot)) {
+        uclock::Logger::Warn(L"一時フォルダの取得に失敗したため、元パスの UClockCore.dll を直接使用します。");
+        return srcDllPath;
+    }
+
+    std::wstring shadowDir(tempRoot, tempLen);
+    if (!shadowDir.empty() && shadowDir.back() != L'\\' && shadowDir.back() != L'/') {
+        shadowDir.push_back(L'\\');
+    }
+    shadowDir += L"UClock";
+    if (!CreateDirectoryW(shadowDir.c_str(), nullptr)) {
+        const DWORD err = GetLastError();
+        if (err != ERROR_ALREADY_EXISTS) {
+            uclock::Logger::Warn(L"シャドウコピー先フォルダの作成に失敗したため、元パスを直接使用します。");
+            return srcDllPath;
+        }
+    }
+
+    wchar_t fileNameBuf[64]{};
+    swprintf_s(fileNameBuf, L"UClockCore_%016llX.dll", static_cast<unsigned long long>(hash));
+    const std::wstring targetFileName = fileNameBuf;
+    const std::wstring targetPath = shadowDir + L"\\" + targetFileName;
+
+    // 今回使用しない古い一時 DLL（PC 再起動後など解放済みのもの）を自動掃除する
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW((shadowDir + L"\\UClockCore_*.dll*").c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+            if (_wcsicmp(fd.cFileName, targetFileName.c_str()) == 0) continue;
+            DeleteFileW((shadowDir + L"\\" + fd.cFileName).c_str());
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+
+    // すでに同じ指紋のシャドウ DLL が正常なサイズで存在する場合はそのまま再利用
+    WIN32_FILE_ATTRIBUTE_DATA dstAttr{};
+    const bool alreadyExists =
+        GetFileAttributesExW(targetPath.c_str(), GetFileExInfoStandard, &dstAttr) &&
+        dstAttr.nFileSizeLow == srcAttr.nFileSizeLow &&
+        dstAttr.nFileSizeHigh == srcAttr.nFileSizeHigh;
+
+    if (!alreadyExists) {
+        const std::wstring tmpCopyPath = targetPath + L".tmp";
+        if (!CopyFileW(srcDllPath.c_str(), tmpCopyPath.c_str(), FALSE)) {
+            uclock::Logger::Warn(L"UClockCore.dll のシャドウコピー作成に失敗したため、元パスを直接使用します。");
+            return srcDllPath;
+        }
+        if (!MoveFileExW(tmpCopyPath.c_str(), targetPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(tmpCopyPath.c_str());
+            // 既に別プロセス等で同名ファイルが置かれていた場合はそれを検証して再利用
+            if (!GetFileAttributesExW(targetPath.c_str(), GetFileExInfoStandard, &dstAttr) ||
+                dstAttr.nFileSizeLow != srcAttr.nFileSizeLow ||
+                dstAttr.nFileSizeHigh != srcAttr.nFileSizeHigh) {
+                uclock::Logger::Warn(L"シャドウコピーの確定に失敗したため、元パスを直接使用します。");
+                return srcDllPath;
+            }
+        }
+    }
+
+    uclock::Logger::Info(L"シャドウコピー経由でコア DLL を読み込みます: " + targetPath);
+    return targetPath;
+}
+
 } // namespace
 
 int WINAPI wWinMain(
@@ -316,6 +446,40 @@ int WINAPI wWinMain(
     const uclock::UClockConfig cfg = uclock::ConfigManager::Load(iniPath);
     uclock::Logger::Initialize(logPath, cfg.enableLog);
     uclock::Logger::Info(L"=== UClock ローダー起動 ===");
+
+    // UClockCore.dll の存在およびバージョン一致チェック（更新時の入れ忘れ・IPC 不整合を防止）
+    if (GetFileAttributesW(coreDllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        uclock::Logger::Error(L"UClockCore.dll が見つかりません: " + coreDllPath);
+        MessageBoxW(
+            nullptr,
+            L"UClockCore.dll が見つかりません。\nUClock.exe と同じフォルダに UClockCore.dll を配置してください。",
+            L"UClock エラー",
+            MB_OK | MB_ICONERROR);
+        CloseHandle(hMutex);
+        return 1;
+    }
+    std::array<uint16_t, 3> expectedExeVer{};
+    bool hasExpectedExeVer = false;
+    {
+        std::array<uint16_t, 3> dllVer{};
+        const std::wstring exePath = GetCurrentModulePath(hInstance);
+        hasExpectedExeVer = ReadFileVersionTriplet(exePath, expectedExeVer);
+        if (hasExpectedExeVer &&
+            ReadFileVersionTriplet(coreDllPath, dllVer) &&
+            expectedExeVer != dllVer) {
+            const std::wstring msg =
+                L"UClock.exe (v" + FormatVersionTriplet(expectedExeVer) + L") と UClockCore.dll (v" +
+                FormatVersionTriplet(dllVer) + L") のバージョンが一致していません。\n\n"
+                L"配布 ZIP 内の UClock.exe と UClockCore.dll の両方を同じフォルダへ上書きしてから再起動してください。";
+            uclock::Logger::Error(msg);
+            MessageBoxW(nullptr, msg.c_str(), L"UClock バージョン不一致", MB_OK | MB_ICONWARNING);
+            CloseHandle(hMutex);
+            return 1;
+        }
+    }
+
+    // 起動時に検証済み UClockCore.dll のシャドウコピーを確定（稼働中の元 DLL 上書きによるバージョン混在を防止）
+    std::wstring shadowCoreDllPath = PrepareShadowCoreDll(coreDllPath);
 
     HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
@@ -393,6 +557,7 @@ int WINAPI wWinMain(
             sharedStateView->pinnedHwnds[i] = 0;
             sharedStateView->pinnedTitles[i][0] = L'\0';
         }
+        wcsncpy_s(sharedStateView->appBaseDir, baseDir.c_str(), _TRUNCATE);
         sharedStateView->loaderCmdWriteSeq = 0;
         sharedStateView->loaderCmdReadSeq = 0;
         for (int i = 0; i < uclock::ipc::kLoaderCommandQueueCapacity; ++i) {
@@ -475,7 +640,18 @@ int WINAPI wWinMain(
             break;
         }
 
-        const HRESULT hr = uclock::loader::XamlInjector::InjectTap(explorerPid, coreDllPath);
+        if (GetFileAttributesW(shadowCoreDllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            // ディスククリーンアップ等で一時ファイルが消された場合のみバージョン再確認の上で再作成
+            std::array<uint16_t, 3> curDllVer{};
+            if (hasExpectedExeVer &&
+                ReadFileVersionTriplet(coreDllPath, curDllVer) &&
+                curDllVer != expectedExeVer) {
+                uclock::Logger::Warn(L"稼働中に UClockCore.dll が別バージョンへ置き換わったため自動再注入を中止します。");
+                break;
+            }
+            shadowCoreDllPath = PrepareShadowCoreDll(coreDllPath);
+        }
+        const HRESULT hr = uclock::loader::XamlInjector::InjectTap(explorerPid, shadowCoreDllPath);
         if (FAILED(hr)) {
             uclock::Logger::Error(L"UClockCore.dll の注入に失敗しました。");
             if (firstAttempt) {

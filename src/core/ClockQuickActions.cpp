@@ -751,6 +751,12 @@ bool ClockVisualController::TryConsumeLeftMouseDown() {
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        // コンテキストメニュー表示中はメニュー項目の左クリックを絶対に横取りしない
+        for (const auto& b : m_bindings) {
+            if (b && b->activeMenuFlyout) {
+                return false;
+            }
+        }
         cfg = m_config;
         if (!m_bindings.empty() && m_bindings.front()) {
             disp = m_bindings.front()->dispatcher;

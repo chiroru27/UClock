@@ -270,12 +270,49 @@ void ClockVisualController::OnElementRemoved(InstanceHandle handle) {
     if (handle == 0) {
         return;
     }
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_bindings.erase(
-        std::remove_if(m_bindings.begin(), m_bindings.end(), [handle](const std::shared_ptr<ClockBinding>& b) {
-            return b && b->sourceHandle == handle;
-        }),
-        m_bindings.end());
+
+    std::vector<std::shared_ptr<ClockBinding>> removed;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_bindings.begin();
+        while (it != m_bindings.end()) {
+            if (*it && (*it)->sourceHandle == handle) {
+                removed.push_back(*it);
+                it = m_bindings.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        // 破棄された要素が保持していた WH_MOUSE フックは、同一スレッドに残存する別モニター時計へ引き継ぐ
+        for (const auto& r : removed) {
+            if (r && r->mouseHook && r->mouseHookThreadId != 0) {
+                for (const auto& alive : m_bindings) {
+                    if (alive && !alive->mouseHook && alive->mouseHookThreadId == r->mouseHookThreadId) {
+                        alive->mouseHook = r->mouseHook;
+                        r->mouseHook = nullptr;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    auto weakSelf = weak_from_this();
+    for (const auto& b : removed) {
+        if (!b || !b->dispatcher) continue;
+        try {
+            if (b->dispatcher.HasThreadAccess()) {
+                RestoreBindingOnUiThread(*b);
+            } else {
+                b->dispatcher.RunAsync(coreui::CoreDispatcherPriority::High, [weakSelf, b]() {
+                    if (auto self = weakSelf.lock()) {
+                        self->RestoreBindingOnUiThread(*b);
+                    }
+                });
+            }
+        } catch (...) {
+        }
+    }
 }
 
 bool ClockVisualController::HasBindings() const {
@@ -1404,16 +1441,30 @@ void ClockVisualController::TryAttachElementOnUiThread(
             true);
 
         // ダイヤル操作中・残り時間確認中・終了点滅中の左クリックを Win32 レベルで遮断するため
-        // この UI スレッド限定の軽量 WH_MOUSE フックを登録する（通常表示時は即素通し）
+        // この UI スレッド限定の軽量 WH_MOUSE フックを 1 スレッドにつき 1 本だけ登録する
+        const DWORD curTid = GetCurrentThreadId();
+        binding->mouseHookThreadId = curTid;
+        bool threadAlreadyHooked = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (const auto& existing : m_bindings) {
+                if (existing && existing->mouseHook && existing->mouseHookThreadId == curTid) {
+                    threadAlreadyHooked = true;
+                    break;
+                }
+            }
+        }
         {
             std::lock_guard<std::mutex> hookLock(g_mouseHookSlotMutex);
             g_mouseHookController = weak_from_this();
         }
-        binding->mouseHook = SetWindowsHookExW(
-            WH_MOUSE,
-            &ClockVisualController::UiThreadMouseHookProc,
-            nullptr,
-            GetCurrentThreadId());
+        if (!threadAlreadyHooked) {
+            binding->mouseHook = SetWindowsHookExW(
+                WH_MOUSE,
+                &ClockVisualController::UiThreadMouseHookProc,
+                nullptr,
+                curTid);
+        }
 
         // 通常表示時のダブルクリック既定アクション
         binding->doubleTappedHandler = input::DoubleTappedEventHandler(

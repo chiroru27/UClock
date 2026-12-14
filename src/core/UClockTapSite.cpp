@@ -51,7 +51,10 @@ HRESULT STDMETHODCALLTYPE UClockTapSite::SetSite(IUnknown* pUnkSite) {
             return S_OK;
         }
 
-        const std::wstring baseDir = ConfigManager::GetModuleDirectory(m_dllModule);
+        std::wstring baseDir = ipc::ReadAppBaseDirFromSharedState();
+        if (baseDir.empty()) {
+            baseDir = ConfigManager::GetModuleDirectory(m_dllModule);
+        }
         const std::wstring iniPath = baseDir + L"\\uclock.ini";
         const std::wstring logPath = baseDir + L"\\uclock.log";
         const UClockConfig cfg = ConfigManager::Load(iniPath);
@@ -85,7 +88,7 @@ HRESULT STDMETHODCALLTYPE UClockTapSite::SetSite(IUnknown* pUnkSite) {
                 }
             }
 
-            m_controller = std::make_shared<ClockVisualController>(m_dllModule, cfg);
+            m_controller = std::make_shared<ClockVisualController>(m_dllModule, baseDir, cfg);
         }
 
         // AdviseVisualTreeChange は SetSite 内で同期実行するとスレッド競合で失敗する場合があるため、

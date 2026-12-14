@@ -341,6 +341,8 @@ void ContextMenuHandler::Show(POINT screenPt, const ContextMenuCallbacks& callba
 
     PostMessageW(owner, WM_NULL, 0, 0);
     DestroyWindow(owner);
+    // 新旧コア DLL が同一 explorer.exe 内に同居した際のクラス名衝突を防ぐため登録解除
+    UnregisterClassW(kMenuOwnerClassName, GetModuleHandleW(nullptr));
 
     if (cmd >= kCmdStartTimerBase + 1 && cmd <= kCmdStartTimerBase + 180) {
         if (callbacks.onStartTimer) {

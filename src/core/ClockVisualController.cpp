@@ -8,9 +8,13 @@ namespace uclock::core {
 
 using namespace detail;
 
-ClockVisualController::ClockVisualController(HMODULE dllModule, const UClockConfig& initialConfig)
+ClockVisualController::ClockVisualController(
+    HMODULE dllModule,
+    const std::wstring& appBaseDir,
+    const UClockConfig& initialConfig)
     : m_dllModule(dllModule)
-    , m_iniPath(ConfigManager::GetIniPath(dllModule))
+    , m_baseDir(appBaseDir.empty() ? ConfigManager::GetModuleDirectory(dllModule) : appBaseDir)
+    , m_iniPath(m_baseDir + L"\\uclock.ini")
     , m_config(initialConfig) {}
 
 ClockVisualController::~ClockVisualController() {
@@ -1006,6 +1010,7 @@ void ClockVisualController::RestoreBindingOnUiThread(ClockBinding& binding) {
             UnhookWindowsHookEx(binding.mouseHook);
             binding.mouseHook = nullptr;
         }
+        binding.mouseHookThreadId = 0;
         if (auto target = binding.eventTarget.get()) {
             if (binding.contextRequestedToken.value != 0) {
                 target.ContextRequested(binding.contextRequestedToken);

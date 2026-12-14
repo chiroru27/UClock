@@ -2,6 +2,8 @@
 
 #include <windows.h>
 #include <cstdint>
+#include <cwchar>
+#include <string>
 
 namespace uclock::ipc {
 
@@ -68,7 +70,7 @@ constexpr wchar_t kTouchpadWheelEventName[] = L"Local\\UClock_TouchpadWheel_Even
 constexpr wchar_t kWindowPinResultEventName[] = L"Local\\UClock_WindowPinResult_Event_v1";
 
 // コアDLL ⇔ ローダー間の軽量状態受け渡し用共有メモリ
-constexpr wchar_t kSharedActionStateMapName[] = L"Local\\UClock_SharedActionState_v12";
+constexpr wchar_t kSharedActionStateMapName[] = L"Local\\UClock_SharedActionState_v13";
 
 enum class LoaderCommandKind : int32_t {
     None = 0,
@@ -145,6 +147,9 @@ struct SharedActionState {
     // ウィンドウピン留め解除リクエスト（コアDLL -> ローダー: 0=すべて解除, 非0=指定 HWND を解除）
     uint64_t unpinTargetHwnd;
 
+    // UClock 本体フォルダパス（ローダー -> コアDLL: シャドウコピー注入時も本体フォルダの ini/exe を参照するため）
+    wchar_t appBaseDir[520];
+
     // コアDLL / 外部コマンド -> ローダー汎用コマンドリングバッファ
     volatile LONG loaderCmdWriteSeq;
     volatile LONG loaderCmdReadSeq;
@@ -216,6 +221,26 @@ inline bool PopLoaderCommand(SharedActionState* st, LoaderCommandKind& outKind) 
     st->loaderCmdReadSeq = readSeq + 1;
     outKind = static_cast<LoaderCommandKind>(raw);
     return true;
+}
+
+// 共有メモリからローダーの本体フォルダパスを取得する（未設定・取得不可時は空文字）
+inline std::wstring ReadAppBaseDirFromSharedState() {
+    HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, kSharedActionStateMapName);
+    if (!hMap) {
+        return {};
+    }
+    std::wstring result;
+    void* view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(SharedActionState));
+    if (view) {
+        const auto* st = reinterpret_cast<const SharedActionState*>(view);
+        const size_t len = wcsnlen(st->appBaseDir, 520);
+        if (len > 0) {
+            result.assign(st->appBaseDir, len);
+        }
+        UnmapViewOfFile(view);
+    }
+    CloseHandle(hMap);
+    return result;
 }
 
 } // namespace uclock::ipc

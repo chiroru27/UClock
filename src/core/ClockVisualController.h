@@ -50,7 +50,7 @@ struct PinnedWindowInfo {
 // XAML タスクバー時計の検出・書式描画・クリップ解除・イベント管理・原状回復を担うコントローラ
 class ClockVisualController : public std::enable_shared_from_this<ClockVisualController> {
 public:
-    ClockVisualController(HMODULE dllModule, const UClockConfig& initialConfig);
+    ClockVisualController(HMODULE dllModule, const std::wstring& appBaseDir, const UClockConfig& initialConfig);
     ~ClockVisualController();
 
     // IVisualTreeServiceCallback2::OnVisualTreeChange (Add) から呼ばれる
@@ -273,6 +273,7 @@ private:
 
         // 同一スレッド限定マウスフック（ダイヤル操作中の通知センター誤起動を完全抑止）
         HHOOK mouseHook = nullptr;
+        DWORD mouseHookThreadId = 0;
 
         // タイマー・イベントハンドル
         winrt::Windows::UI::Xaml::DispatcherTimer timer{ nullptr };
@@ -345,6 +346,7 @@ private:
     };
 
     HMODULE m_dllModule = nullptr;
+    std::wstring m_baseDir;
     std::wstring m_iniPath;
 
     mutable std::mutex m_mutex;

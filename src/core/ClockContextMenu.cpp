@@ -64,6 +64,7 @@ void ClockVisualController::ShowContextMenuOnUiThread(
     // ダイヤル選択中やヒント表示中・シングルクリック保留中に右クリックされた場合は解除して通常表示へ戻す
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        m_qa.pointerOverClock = false;
         m_qa.pendingSingleClick = false;
         m_qa.pendingSingleClickTick = 0;
         if (m_qa.dialMode != DialMode::Origin) {
@@ -75,7 +76,7 @@ void ClockVisualController::ShowContextMenuOnUiThread(
     StopDeferredSingleClickTimerOnUiThread();
     SyncHintTooltip(L"");
 
-    const std::wstring loaderExePath = ConfigManager::GetModuleDirectory(m_dllModule) + L"\\UClock.exe";
+    const std::wstring loaderExePath = m_baseDir + L"\\UClock.exe";
 
     UClockConfig cfgSnap;
     bool timerActive = false;
