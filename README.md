@@ -1,5 +1,7 @@
 # UClock — Windows 11（22H2〜26H2 対応）カスタムタスクバー時計
 
+日本語 | [English](README.en.md)
+
 ![UClock アイコン](docs/banner.png)
 
 Windows 11 の XAML ベース新タスクバー（上配置・細い状態を含む）に対応した、軽量・完全ポータブルなカスタムタスクバー時計です（※実機での動作確認環境は Windows 11 26H2 です）。
