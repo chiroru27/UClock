@@ -7,7 +7,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
+#include <cwchar>
 #include <cwctype>
+#include <iterator>
 #include <vector>
 
 namespace uclock::loader {
@@ -26,6 +29,109 @@ struct WinHttpHandle {
     WinHttpHandle(const WinHttpHandle&) = delete;
     WinHttpHandle& operator=(const WinHttpHandle&) = delete;
 };
+
+// Cancel() による別スレッドからの即時中断と二重クローズ防止を両立するリクエストハンドルガード
+struct CancellableRequestHandle {
+    HINTERNET handle = nullptr;
+    UpdateCancelContext* cancelCtx = nullptr;
+
+    CancellableRequestHandle(HINTERNET h, UpdateCancelContext* ctx) : cancelCtx(ctx) {
+        if (!h) {
+            return;
+        }
+        if (cancelCtx) {
+            if (cancelCtx->AttachRequest(h)) {
+                handle = h;
+            }
+        } else {
+            handle = h;
+        }
+    }
+
+    ~CancellableRequestHandle() {
+        if (!handle) {
+            return;
+        }
+        if (cancelCtx) {
+            cancelCtx->CloseAttachedRequest(handle);
+        } else {
+            WinHttpCloseHandle(handle);
+        }
+        handle = nullptr;
+    }
+
+    CancellableRequestHandle(const CancellableRequestHandle&) = delete;
+    CancellableRequestHandle& operator=(const CancellableRequestHandle&) = delete;
+};
+
+bool EndsWithWideCaseInsensitive(const std::wstring& s, const wchar_t* suffix) {
+    const size_t sufLen = std::wcslen(suffix);
+    if (s.size() < sufLen) return false;
+    return _wcsicmp(s.c_str() + (s.size() - sufLen), suffix) == 0;
+}
+
+bool StartsWithWideCaseInsensitive(const std::wstring& s, const wchar_t* prefix) {
+    const size_t preLen = std::wcslen(prefix);
+    if (s.size() < preLen) return false;
+    return _wcsnicmp(s.c_str(), prefix, preLen) == 0;
+}
+
+// GitHub の公式リリースページ URL（HTTPS + github.com + 本リポジトリ配下）かを検証する
+bool IsAllowedGitHubReleaseUrl(const std::wstring& url) {
+    if (url.empty()) {
+        return false;
+    }
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t hostBuf[256]{};
+    wchar_t pathBuf[2048]{};
+    uc.lpszHostName = hostBuf;
+    uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
+    uc.lpszUrlPath = pathBuf;
+    uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
+    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc) ||
+        uc.nScheme != INTERNET_SCHEME_HTTPS) {
+        return false;
+    }
+    if (_wcsicmp(hostBuf, L"github.com") != 0) {
+        return false;
+    }
+    const std::wstring path(pathBuf);
+    return StartsWithWideCaseInsensitive(path, L"/chiroru27/UClock/") ||
+           _wcsicmp(path.c_str(), L"/chiroru27/UClock") == 0;
+}
+
+// ダウンロード先ホストが GitHub 公式ドメイン（github.com または *.githubusercontent.com）かを検証する
+bool IsAllowedGitHubDownloadHost(const std::wstring& host) {
+    if (host.empty()) {
+        return false;
+    }
+    if (_wcsicmp(host.c_str(), L"github.com") == 0) {
+        return true;
+    }
+    constexpr wchar_t kSuffix[] = L".githubusercontent.com";
+    return host.size() > (std::size(kSuffix) - 1) &&
+           EndsWithWideCaseInsensitive(host, kSuffix);
+}
+
+bool IsAllowedGitHubDownloadUrl(const std::wstring& url) {
+    if (url.empty()) {
+        return false;
+    }
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t hostBuf[256]{};
+    wchar_t pathBuf[2048]{};
+    uc.lpszHostName = hostBuf;
+    uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
+    uc.lpszUrlPath = pathBuf;
+    uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
+    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc) ||
+        uc.nScheme != INTERNET_SCHEME_HTTPS) {
+        return false;
+    }
+    return IsAllowedGitHubDownloadHost(hostBuf);
+}
 
 std::wstring Utf8ToWide(const std::string& utf8) {
     if (utf8.empty()) return {};
@@ -183,9 +289,68 @@ HINTERNET OpenWinHttpSession() {
 
 } // namespace
 
-UpdateCheckResult CheckLatestReleaseSync(const std::wstring& currentVersion) {
+void UpdateCancelContext::Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cancelled_.store(false);
+    activeRequest_ = nullptr;
+}
+
+void UpdateCancelContext::Cancel() {
+    HINTERNET toClose = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cancelled_.store(true);
+        toClose = static_cast<HINTERNET>(activeRequest_);
+        activeRequest_ = nullptr;
+    }
+    if (toClose) {
+        WinHttpCloseHandle(toClose);
+    }
+}
+
+bool UpdateCancelContext::AttachRequest(void* hRequest) {
+    if (!hRequest) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!cancelled_.load()) {
+            activeRequest_ = hRequest;
+            return true;
+        }
+    }
+    // 登録時点で既にキャンセル要求が来ていた場合は即座に閉じる
+    WinHttpCloseHandle(static_cast<HINTERNET>(hRequest));
+    return false;
+}
+
+void UpdateCancelContext::CloseAttachedRequest(void* hRequest) {
+    if (!hRequest) {
+        return;
+    }
+    HINTERNET toClose = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (activeRequest_ == hRequest) {
+            toClose = static_cast<HINTERNET>(activeRequest_);
+            activeRequest_ = nullptr;
+        }
+    }
+    if (toClose) {
+        WinHttpCloseHandle(toClose);
+    }
+}
+
+UpdateCheckResult CheckLatestReleaseSync(
+    const std::wstring& currentVersion,
+    UpdateCancelContext* cancelCtx) {
     UpdateCheckResult res;
     res.releaseUrl = kReleasesUrl;
+
+    if (cancelCtx && cancelCtx->IsCancelled()) {
+        res.errorMessage = L"確認を中止しました。";
+        return res;
+    }
 
     WinHttpHandle hSession(OpenWinHttpSession());
     if (!hSession.handle) {
@@ -203,16 +368,20 @@ UpdateCheckResult CheckLatestReleaseSync(const std::wstring& currentVersion) {
         return res;
     }
 
-    WinHttpHandle hRequest(WinHttpOpenRequest(
-        hConnect.handle,
-        L"GET",
-        L"/repos/chiroru27/UClock/releases/latest",
-        nullptr,
-        WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES,
-        WINHTTP_FLAG_SECURE));
+    CancellableRequestHandle hRequest(
+        WinHttpOpenRequest(
+            hConnect.handle,
+            L"GET",
+            L"/repos/chiroru27/UClock/releases/latest",
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            WINHTTP_FLAG_SECURE),
+        cancelCtx);
     if (!hRequest.handle) {
-        res.errorMessage = L"リクエストの作成に失敗しました。";
+        res.errorMessage = (cancelCtx && cancelCtx->IsCancelled())
+            ? L"確認を中止しました。"
+            : L"リクエストの作成に失敗しました。";
         return res;
     }
 
@@ -228,7 +397,9 @@ UpdateCheckResult CheckLatestReleaseSync(const std::wstring& currentVersion) {
             0,
             0) ||
         !WinHttpReceiveResponse(hRequest.handle, nullptr)) {
-        res.errorMessage = L"通信に失敗しました（ネットワーク接続をご確認ください）。";
+        res.errorMessage = (cancelCtx && cancelCtx->IsCancelled())
+            ? L"確認を中止しました。"
+            : L"通信に失敗しました（ネットワーク接続をご確認ください）。";
         return res;
     }
 
@@ -242,13 +413,23 @@ UpdateCheckResult CheckLatestReleaseSync(const std::wstring& currentVersion) {
             &statusSize,
             WINHTTP_NO_HEADER_INDEX) ||
         statusCode != 200) {
-        res.errorMessage = L"GitHub から最新情報を取得できませんでした（HTTP " + std::to_wstring(statusCode) + L"）。";
+        if (cancelCtx && cancelCtx->IsCancelled()) {
+            res.errorMessage = L"確認を中止しました。";
+        } else if (statusCode == 404) {
+            res.errorMessage = L"公開リリースがまだ見つかりませんでした（HTTP 404）。";
+        } else {
+            res.errorMessage = L"GitHub から最新情報を取得できませんでした（HTTP " + std::to_wstring(statusCode) + L"）。";
+        }
         return res;
     }
 
     std::string body;
     constexpr size_t kMaxBodyBytes = 256 * 1024;
     for (;;) {
+        if (cancelCtx && cancelCtx->IsCancelled()) {
+            res.errorMessage = L"確認を中止しました。";
+            return res;
+        }
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(hRequest.handle, &avail) || avail == 0) {
             break;
@@ -267,6 +448,11 @@ UpdateCheckResult CheckLatestReleaseSync(const std::wstring& currentVersion) {
         body.resize(prevSize + readBytes);
     }
 
+    if (cancelCtx && cancelCtx->IsCancelled()) {
+        res.errorMessage = L"確認を中止しました。";
+        return res;
+    }
+
     std::string tagUtf8;
     if (!ExtractJsonStringField(body, 0, body.size(), "tag_name", tagUtf8) || tagUtf8.empty()) {
         res.errorMessage = L"リリース情報の解析に失敗しました。";
@@ -276,7 +462,10 @@ UpdateCheckResult CheckLatestReleaseSync(const std::wstring& currentVersion) {
 
     std::string htmlUrlUtf8;
     if (ExtractJsonStringField(body, 0, body.size(), "html_url", htmlUrlUtf8) && !htmlUrlUtf8.empty()) {
-        res.releaseUrl = Utf8ToWide(htmlUrlUtf8);
+        const std::wstring candidateUrl = Utf8ToWide(htmlUrlUtf8);
+        if (IsAllowedGitHubReleaseUrl(candidateUrl)) {
+            res.releaseUrl = candidateUrl;
+        }
     }
 
     // "assets" 配列から .zip アセットのファイル名と直接ダウンロード URL を取得
@@ -292,9 +481,10 @@ UpdateCheckResult CheckLatestReleaseSync(const std::wstring& currentVersion) {
             std::string dlUrlUtf8;
             size_t afterUrl = afterName;
             if (ExtractJsonStringField(body, afterName, body.size(), "browser_download_url", dlUrlUtf8, &afterUrl)) {
-                if (EndsWithCaseInsensitive(assetNameUtf8, ".zip") && !dlUrlUtf8.empty()) {
+                const std::wstring candidateDl = Utf8ToWide(dlUrlUtf8);
+                if (EndsWithCaseInsensitive(assetNameUtf8, ".zip") && IsAllowedGitHubDownloadUrl(candidateDl)) {
                     res.assetName = Utf8ToWide(assetNameUtf8);
-                    res.assetDownloadUrl = Utf8ToWide(dlUrlUtf8);
+                    res.assetDownloadUrl = candidateDl;
                     break;
                 }
                 scanPos = afterUrl;
@@ -312,12 +502,17 @@ UpdateCheckResult CheckLatestReleaseSync(const std::wstring& currentVersion) {
 bool DownloadFileWithProgressSync(
     const std::wstring& url,
     const std::wstring& destPath,
-    const std::atomic<bool>& cancelFlag,
+    UpdateCancelContext& cancelCtx,
     std::function<void(int percent, uint64_t receivedBytes, uint64_t totalBytes)> onProgress,
     std::wstring& outError) {
     outError.clear();
     if (url.empty() || destPath.empty()) {
         outError = L"ダウンロード先が指定されていません。";
+        return false;
+    }
+
+    if (cancelCtx.IsCancelled()) {
+        outError = L"ダウンロードを中止しました。";
         return false;
     }
 
@@ -331,8 +526,8 @@ bool DownloadFileWithProgressSync(
     uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
     if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc) ||
         uc.nScheme != INTERNET_SCHEME_HTTPS ||
-        hostBuf[0] == L'\0') {
-        outError = L"安全な HTTPS ダウンロード URL ではありません。";
+        !IsAllowedGitHubDownloadHost(hostBuf)) {
+        outError = L"安全な GitHub HTTPS ダウンロード URL ではありません。";
         return false;
     }
 
@@ -351,16 +546,20 @@ bool DownloadFileWithProgressSync(
         return false;
     }
 
-    WinHttpHandle hRequest(WinHttpOpenRequest(
-        hConnect.handle,
-        L"GET",
-        pathBuf,
-        nullptr,
-        WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES,
-        WINHTTP_FLAG_SECURE));
+    CancellableRequestHandle hRequest(
+        WinHttpOpenRequest(
+            hConnect.handle,
+            L"GET",
+            pathBuf,
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            WINHTTP_FLAG_SECURE),
+        &cancelCtx);
     if (!hRequest.handle) {
-        outError = L"ダウンロードリクエストの作成に失敗しました。";
+        outError = cancelCtx.IsCancelled()
+            ? L"ダウンロードを中止しました。"
+            : L"ダウンロードリクエストの作成に失敗しました。";
         return false;
     }
 
@@ -377,7 +576,9 @@ bool DownloadFileWithProgressSync(
             0,
             0) ||
         !WinHttpReceiveResponse(hRequest.handle, nullptr)) {
-        outError = L"ダウンロードの開始に失敗しました（ネットワーク接続をご確認ください）。";
+        outError = cancelCtx.IsCancelled()
+            ? L"ダウンロードを中止しました。"
+            : L"ダウンロードの開始に失敗しました（ネットワーク接続をご確認ください）。";
         return false;
     }
 
@@ -391,7 +592,9 @@ bool DownloadFileWithProgressSync(
             &statusSize,
             WINHTTP_NO_HEADER_INDEX) ||
         statusCode != 200) {
-        outError = L"ファイルの取得に失敗しました（HTTP " + std::to_wstring(statusCode) + L"）。";
+        outError = cancelCtx.IsCancelled()
+            ? L"ダウンロードを中止しました。"
+            : (L"ファイルの取得に失敗しました（HTTP " + std::to_wstring(statusCode) + L"）。");
         return false;
     }
 
@@ -439,7 +642,7 @@ bool DownloadFileWithProgressSync(
     bool ok = true;
 
     for (;;) {
-        if (cancelFlag.load()) {
+        if (cancelCtx.IsCancelled()) {
             ok = false;
             outError = L"ダウンロードを中止しました。";
             break;
@@ -447,7 +650,9 @@ bool DownloadFileWithProgressSync(
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(hRequest.handle, &avail)) {
             ok = false;
-            outError = L"ダウンロード中に通信エラーが発生しました。";
+            outError = cancelCtx.IsCancelled()
+                ? L"ダウンロードを中止しました。"
+                : L"ダウンロード中に通信エラーが発生しました。";
             break;
         }
         if (avail == 0) {
@@ -457,7 +662,9 @@ bool DownloadFileWithProgressSync(
         DWORD readBytes = 0;
         if (!WinHttpReadData(hRequest.handle, buffer.data(), toRead, &readBytes)) {
             ok = false;
-            outError = L"データの読み取りに失敗しました。";
+            outError = cancelCtx.IsCancelled()
+                ? L"ダウンロードを中止しました。"
+                : L"データの読み取りに失敗しました。";
             break;
         }
         if (readBytes == 0) {

@@ -653,7 +653,9 @@ int WINAPI wWinMain(
         }
         const HRESULT hr = uclock::loader::XamlInjector::InjectTap(explorerPid, shadowCoreDllPath);
         if (FAILED(hr)) {
-            uclock::Logger::Error(L"UClockCore.dll の注入に失敗しました。");
+            wchar_t hrBuf[32]{};
+            swprintf_s(hrBuf, L"0x%08X", static_cast<unsigned int>(hr));
+            uclock::Logger::Error(std::wstring(L"UClockCore.dll の注入に失敗しました: hr=") + hrBuf);
             if (firstAttempt) {
                 MessageBoxW(
                     nullptr,

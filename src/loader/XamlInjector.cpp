@@ -134,7 +134,9 @@ HRESULT XamlInjector::InjectTap(
     HANDLE hReady = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, ipc::kReadyEventName);
     HANDLE hCleanupDone = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, ipc::kCleanupDoneEventName);
 
+    constexpr int kMaxVisualDiagSlots = 2048;
     HRESULT hr = E_FAIL;
+    HRESULT firstNonNotFoundHr = S_OK;
     bool attachedReady = false;
 
     for (int attempt = 1; attempt <= maxRetries && !attachedReady; ++attempt) {
@@ -142,8 +144,9 @@ HRESULT XamlInjector::InjectTap(
             L"XAML TAP 注入を試行中 (" + std::to_wstring(attempt) + L"/" +
             std::to_wstring(maxRetries) + L") PID=" + std::to_wstring(explorerPid));
 
-        // TranslucentTB 等と接続スロットが競合しないよう VisualDiagConnection1〜32 を順に探索
-        for (int connIdx = 1; connIdx <= 32; ++connIdx) {
+        // Windows 側の仕様で VisualDiagConnectionN は explorer.exe 再起動まで再利用されず連番が進むため、
+        // TranslucentTB 等との共存や複数回の通常再起動でも枯渇しないよう十分な上限まで探索する
+        for (int connIdx = 1; connIdx <= kMaxVisualDiagSlots; ++connIdx) {
             const std::wstring endpoint = L"VisualDiagConnection" + std::to_wstring(connIdx);
 
             if (hReady) ResetEvent(hReady);
@@ -162,6 +165,9 @@ HRESULT XamlInjector::InjectTap(
             }
 
             if (FAILED(hr)) {
+                if (SUCCEEDED(firstNonNotFoundHr)) {
+                    firstNonNotFoundHr = hr;
+                }
                 Logger::Warn(endpoint + L" 注入失敗: hr=" + FormatHr(hr));
                 continue;
             }
@@ -179,6 +185,9 @@ HRESULT XamlInjector::InjectTap(
                 }
                 Logger::Warn(endpoint + L" では UClockCore の初期化が完了しませんでした。次のスロットを試行します。");
                 hr = E_FAIL;
+                if (SUCCEEDED(firstNonNotFoundHr)) {
+                    firstNonNotFoundHr = hr;
+                }
             } else {
                 attachedReady = true;
                 break;
@@ -190,10 +199,23 @@ HRESULT XamlInjector::InjectTap(
         }
     }
 
+    const HRESULT finalHr = attachedReady
+        ? S_OK
+        : (FAILED(firstNonNotFoundHr) ? firstNonNotFoundHr : (FAILED(hr) ? hr : E_FAIL));
+
+    if (!attachedReady) {
+        Logger::Error(
+            L"すべての XAML エンドポイント (1.." + std::to_wstring(kMaxVisualDiagSlots) +
+            L") で UClockCore.dll の接続に失敗しました: hr=" + FormatHr(finalHr) +
+            L" / pid=" + std::to_wstring(explorerPid) +
+            L" / xaml=" + xamlDiagDll +
+            L" / dll=" + tapDllFullPath);
+    }
+
     if (hCleanupDone) CloseHandle(hCleanupDone);
     if (hReady) CloseHandle(hReady);
     FreeLibrary(hXamlMod);
-    return attachedReady ? S_OK : (FAILED(hr) ? hr : E_FAIL);
+    return finalHr;
 }
 
 } // namespace uclock::loader

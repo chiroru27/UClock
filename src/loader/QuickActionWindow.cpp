@@ -12,6 +12,7 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <objidl.h>
 #include <shellapi.h>
 #include <algorithm>
 #include <array>
@@ -27,6 +28,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+namespace Gdiplus {
+using std::max;
+using std::min;
+}
+#include <gdiplus.h>
 
 namespace uclock::loader {
 
@@ -49,6 +56,8 @@ constexpr UINT kMsgUpdateCheckDone = WM_APP + 24;
 constexpr UINT kMsgDownloadProgress = WM_APP + 25;
 constexpr UINT kMsgDownloadDone = WM_APP + 26;
 constexpr int kTabCount = 9;
+constexpr int kContentCardRadiusPx = 4;
+constexpr COLORREF kContentCardBorderColor = RGB(224, 224, 224);
 
 constexpr int kTabClockFormat = 0;
 constexpr int kTabGeneral = 1;
@@ -59,6 +68,84 @@ constexpr int kTabCaffeine = 5;
 constexpr int kTabEyedropper = 6;
 constexpr int kTabWindowPin = 7;
 constexpr int kTabAbout = 8;
+
+// 設定ウィンドウ表示中のみ GDI+ を有効化する RAII ガード
+struct ScopedGdiplus {
+    ULONG_PTR token = 0;
+    bool initialized = false;
+
+    ScopedGdiplus() {
+        Gdiplus::GdiplusStartupInput input;
+        initialized = (Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok);
+    }
+    ~ScopedGdiplus() {
+        if (initialized) {
+            Gdiplus::GdiplusShutdown(token);
+        }
+    }
+    ScopedGdiplus(const ScopedGdiplus&) = delete;
+    ScopedGdiplus& operator=(const ScopedGdiplus&) = delete;
+};
+
+void AddRoundedRectToPath(
+    Gdiplus::GraphicsPath& path,
+    float x,
+    float y,
+    float w,
+    float h,
+    float radius) {
+    const float maxR = std::min(w, h) * 0.5f;
+    const float r = std::clamp(radius, 0.0f, maxR);
+    if (r <= 0.0f) {
+        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+        return;
+    }
+    const float d = r * 2.0f;
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+// 右ペインの角丸カード（背景塗り＋1px アンチエイリアス枠線）を描画する
+void DrawRoundedCard(
+    HDC hdc,
+    const RECT& rc,
+    COLORREF fillColor,
+    COLORREF borderColor,
+    int radiusPx,
+    bool fillInterior) {
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    if (!hdc || w <= 2 || h <= 2) {
+        return;
+    }
+
+    Gdiplus::Graphics g(hdc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+
+    const float x = static_cast<float>(rc.left) + 0.5f;
+    const float y = static_cast<float>(rc.top) + 0.5f;
+    const float fw = static_cast<float>(w) - 1.0f;
+    const float fh = static_cast<float>(h) - 1.0f;
+    const float r = static_cast<float>(std::max(0, radiusPx));
+
+    Gdiplus::GraphicsPath path;
+    AddRoundedRectToPath(path, x, y, fw, fh, r);
+
+    if (fillInterior) {
+        Gdiplus::SolidBrush fillBrush(Gdiplus::Color(
+            255, GetRValue(fillColor), GetGValue(fillColor), GetBValue(fillColor)));
+        g.FillPath(&fillBrush, &path);
+    }
+
+    Gdiplus::Pen borderPen(
+        Gdiplus::Color(255, GetRValue(borderColor), GetGValue(borderColor), GetBValue(borderColor)),
+        1.0f);
+    g.DrawPath(&borderPen, &path);
+}
 
 // マイクロ秒精度で現在の経過ミリ秒を取得する（周波数は初回のみ取得して再利用）
 double NowMs() {
@@ -127,6 +214,8 @@ constexpr int kIdAboutOpenReleaseBtn = 3584;
 constexpr int kIdAboutStatusText = 3585;
 constexpr int kIdAboutOpenGitHubBtn = 3586;
 constexpr int kIdAboutOpenIniBtn = 3587;
+constexpr int kIdAboutVersionLabel = 3588;
+constexpr int kIdAboutDescLabel = 3589;
 
 struct ClockPresetItem {
     const wchar_t* label;
@@ -657,7 +746,7 @@ struct QuickActionState {
     HICON aboutBigIcon = nullptr;
     UpdateCheckResult latestUpdateResult;
     std::atomic<bool> updateTaskRunning{ false };
-    std::atomic<bool> updateCancelFlag{ false };
+    UpdateCancelContext updateCancelCtx;
     std::mutex updateMutex;
     std::thread updateWorkerThread;
     std::wstring downloadProgressText;
@@ -668,7 +757,7 @@ struct QuickActionState {
     bool suppressChangeEvents = false;
 
     void StopUpdateWorker() {
-        updateCancelFlag.store(true);
+        updateCancelCtx.Cancel();
         if (updateWorkerThread.joinable()) {
             updateWorkerThread.join();
         }
@@ -852,7 +941,10 @@ void StepNavSidebarAnimation(HWND navHwnd, QuickActionState& state, double nowMs
                 const double targetCenter = (state.nav.targetTop + state.nav.targetBottom) * 0.5;
                 const double curCenter = startCenter + (targetCenter - startCenter) * progress;
                 const double restH = std::max(4.0, state.nav.targetBottom - state.nav.targetTop);
-                const double curH = restH * (1.0 + 0.15 * std::sin(kPi * progress));
+                // 移動距離に応じて伸び率を変化させる（隣接タブ約 1.45 倍〜長距離移動時最大約 1.95 倍）
+                const double travel = std::abs(targetCenter - startCenter);
+                const double stretch = std::clamp(0.35 + (travel / restH) * 0.04, 0.45, 0.95);
+                const double curH = restH * (1.0 + stretch * std::sin(kPi * progress));
                 const double halfH = curH * 0.5;
                 state.nav.curTop = curCenter - halfH;
                 state.nav.curBottom = curCenter + halfH;
@@ -1059,7 +1151,8 @@ LRESULT CALLBACK NavSidebarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                         RoundRect(
                             memDc,
                             pillRc.left, pillRc.top, pillRc.right, pillRc.bottom,
-                            state->Scale(6), state->Scale(6));
+                            state->Scale(kContentCardRadiusPx * 2),
+                            state->Scale(kContentCardRadiusPx * 2));
                         SelectObject(memDc, oldBr);
                         SelectObject(memDc, oldPen);
                         DeleteObject(bgBr);
@@ -1245,6 +1338,7 @@ LRESULT CALLBACK PaneFadeOverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             HBITMAP memBmp = state->paneBackBmp;
             if (memDc && memBmp) {
                 HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+                // 角丸カードの内側矩形だけを高速 GDI で合成する（VSync フルレート維持）
                 FillRect(memDc, &rc, state->tabPageBgBrush);
 
                 if (state->paneSnapBmp && state->paneFadeAlpha > 0 &&
@@ -1478,10 +1572,12 @@ void FinishRightPaneTransition(HWND hwnd, QuickActionState& state) {
 }
 
 bool CaptureRightPaneSnapshot(HWND hwnd, QuickActionState& state) {
-    const int paneX = state.contentPaneRect.left + 1;
-    const int paneY = state.contentPaneRect.top + 1;
-    const int paneW = (state.contentPaneRect.right - state.contentPaneRect.left) - 2;
-    const int paneH = (state.contentPaneRect.bottom - state.contentPaneRect.top) - 2;
+    // 角丸枠線の内側に収まる範囲だけを撮影し、外側の固定カード枠へ影響させない
+    const int inset = state.Scale(kContentCardRadiusPx + 1);
+    const int paneX = state.contentPaneRect.left + inset;
+    const int paneY = state.contentPaneRect.top + inset;
+    const int paneW = (state.contentPaneRect.right - state.contentPaneRect.left) - inset * 2;
+    const int paneH = (state.contentPaneRect.bottom - state.contentPaneRect.top) - inset * 2;
     if (paneW <= 0 || paneH <= 0 || !state.tabPageBgBrush) {
         return false;
     }
@@ -2257,7 +2353,7 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
     }
     state.aboutBigIcon = static_cast<HICON>(LoadImageW(
         state.hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
-        S(48), S(48), LR_DEFAULTCOLOR));
+        S(64), S(64), LR_DEFAULTCOLOR));
     state.fluentIconFont = CreateFontW(
         -MulDiv(25, static_cast<int>(state.dpi), 144),
         0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -2932,48 +3028,49 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
     // タブ 8: UClock について（バージョン情報・アップデート確認・設定ファイル）
     // ==========================================================================
     {
-        int y = pageY;
+        int y = pageY + S(4);
         const int gx = pageX;
         const int gw = pageW;
         const int ix = gx + S(16);
 
-        // 1. アプリ情報ヘッダー（GitHub リンクテキストを内蔵）
-        AddToTab(kTabAbout, CreateChild(
-            hwnd, state.hInstance, L"BUTTON", L"アプリケーション情報",
-            BS_GROUPBOX, 0, gx, y, gw, S(128), 0, state.uiFont));
-
-        const int iconSz = S(48);
+        // 1. アプリ情報ヘッダー（グループ枠なしのシンプルなレイアウト）
+        const int hdrX = gx + S(4);
+        const int hdrW = gw - S(8);
+        const int iconSz = S(64);
         AddToTab(kTabAbout, CreateChild(
             hwnd, state.hInstance, L"STATIC", L"",
             SS_OWNERDRAW, 0,
-            ix, y + S(36), iconSz, iconSz, kIdAboutIconBox, state.uiFont));
+            hdrX, y, iconSz, iconSz, kIdAboutIconBox, state.uiFont));
 
-        const int infoX = ix + iconSz + S(16);
-        const int infoW = (gx + gw - S(16)) - infoX;
-        const std::wstring titleVer = std::wstring(L"UClock  v") + kAppVersion;
+        const int infoX = hdrX + iconSz + S(16);
+        const int infoW = (hdrX + hdrW) - infoX;
         AddToTab(kTabAbout, CreateChild(
-            hwnd, state.hInstance, L"STATIC", titleVer.c_str(),
+            hwnd, state.hInstance, L"STATIC", L"UClock",
             SS_LEFT | SS_NOPREFIX, 0,
-            infoX, y + S(22), infoW, S(26), kIdAboutTitleLabel,
+            infoX, y + S(10), infoW, S(26), kIdAboutTitleLabel,
             state.aboutTitleFont ? state.aboutTitleFont : state.uiFont));
+
+        const std::wstring verSub =
+            std::wstring(L"バージョン ") + kAppVersion + L"  \u2022  MIT License";
+        AddToTab(kTabAbout, CreateChild(
+            hwnd, state.hInstance, L"STATIC", verSub.c_str(),
+            SS_LEFT | SS_NOPREFIX, 0,
+            infoX, y + S(40), infoW, S(18), kIdAboutVersionLabel, state.helpFont));
+
         AddToTab(kTabAbout, CreateChild(
             hwnd, state.hInstance, L"STATIC",
-            L"Windows 11 タスクバー時計カスタマイズ ＆ クイックアクションツール",
+            L"細いタスクバーでの 2 段表示や書式カスタマイズに加え、様々なクイックアクションを備えた軽量な常駐時計ツールです。",
             SS_LEFT | SS_NOPREFIX, 0,
-            infoX, y + S(50), infoW, S(20), 0, state.uiFont));
-        AddToTab(kTabAbout, CreateChild(
-            hwnd, state.hInstance, L"STATIC",
-            L"\u00A9 2026 chiroru  |  MIT License  |  ポータブル動作（レジストリ書き込みなし）",
-            SS_LEFT | SS_NOPREFIX, 0,
-            infoX, y + S(74), infoW, S(18), 0, state.helpFont));
+            hdrX, y + S(74), hdrW, S(34), kIdAboutDescLabel, state.helpFont));
+
         const std::wstring ghLinkText = std::wstring(L"GitHub: ") + kRepoUrl;
         AddToTab(kTabAbout, CreateChild(
             hwnd, state.hInstance, L"STATIC", ghLinkText.c_str(),
             SS_LEFT | SS_NOTIFY | SS_NOPREFIX, 0,
-            infoX, y + S(98), infoW, S(18), kIdAboutOpenGitHubBtn,
+            hdrX, y + S(114), hdrW, S(18), kIdAboutOpenGitHubBtn,
             state.aboutLinkFont ? state.aboutLinkFont : state.helpFont));
 
-        y += S(140);
+        y += S(142);
 
         // 2. アップデート確認グループ
         AddToTab(kTabAbout, CreateChild(
@@ -3057,13 +3154,14 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         SS_RIGHT | SS_NOPREFIX, 0,
         margin, btnY + btnH + S(8), rightEnd - margin, S(18), kIdCopyrightText, state.helpFont);
 
-    // 右ペイン切替フェードイン用のオフスクリーンアニメーションキャンバス（初期非表示）
+    // 右ペイン切替フェードイン用の高速キャンバス（角丸枠線の内側に配置・初期非表示）
+    const int fadeInset = S(kContentCardRadiusPx + 1);
     state.paneFadeHwnd = CreateWindowExW(
         0,
         kPaneFadeOverlayWndClass,
         L"",
         WS_CHILD,
-        paneX + 1, paneY + 1, paneW - 2, paneH - 2,
+        paneX + fadeInset, paneY + fadeInset, paneW - fadeInset * 2, paneH - fadeInset * 2,
         hwnd,
         nullptr,
         state.hInstance,
@@ -3113,20 +3211,20 @@ void StartUpdateCheckAsync(HWND hwnd, QuickActionState& state) {
     if (state.updateWorkerThread.joinable()) {
         state.updateWorkerThread.join();
     }
-    state.updateCancelFlag.store(false);
+    state.updateCancelCtx.Reset();
 
     if (HWND chkBtn = GetDlgItem(hwnd, kIdAboutCheckUpdateBtn)) EnableWindow(chkBtn, FALSE);
     if (HWND dlBtn = GetDlgItem(hwnd, kIdAboutDownloadBtn)) EnableWindow(dlBtn, FALSE);
     SetWindowTextW(GetDlgItem(hwnd, kIdAboutStatusText), L"GitHub で最新リリースを確認中...");
 
     state.updateWorkerThread = std::thread([hwnd, &state]() {
-        UpdateCheckResult res = CheckLatestReleaseSync(kAppVersion);
+        UpdateCheckResult res = CheckLatestReleaseSync(kAppVersion, &state.updateCancelCtx);
         {
             std::lock_guard<std::mutex> lock(state.updateMutex);
             state.latestUpdateResult = std::move(res);
         }
         state.updateTaskRunning.store(false);
-        if (!state.updateCancelFlag.load() && IsWindow(hwnd)) {
+        if (!state.updateCancelCtx.IsCancelled() && IsWindow(hwnd)) {
             PostMessageW(hwnd, kMsgUpdateCheckDone, 0, 0);
         }
     });
@@ -3149,7 +3247,7 @@ void StartUpdateDownloadAsync(HWND hwnd, QuickActionState& state, const std::wst
     if (state.updateWorkerThread.joinable()) {
         state.updateWorkerThread.join();
     }
-    state.updateCancelFlag.store(false);
+    state.updateCancelCtx.Reset();
 
     if (HWND chkBtn = GetDlgItem(hwnd, kIdAboutCheckUpdateBtn)) EnableWindow(chkBtn, FALSE);
     if (HWND dlBtn = GetDlgItem(hwnd, kIdAboutDownloadBtn)) EnableWindow(dlBtn, FALSE);
@@ -3160,7 +3258,7 @@ void StartUpdateDownloadAsync(HWND hwnd, QuickActionState& state, const std::wst
         const bool ok = DownloadFileWithProgressSync(
             dlUrl,
             destPath,
-            state.updateCancelFlag,
+            state.updateCancelCtx,
             [hwnd, &state](int percent, uint64_t receivedBytes, uint64_t /*totalBytes*/) {
                 std::wstring txt;
                 if (percent >= 0) {
@@ -3173,7 +3271,7 @@ void StartUpdateDownloadAsync(HWND hwnd, QuickActionState& state, const std::wst
                     std::lock_guard<std::mutex> lock(state.updateMutex);
                     state.downloadProgressText = std::move(txt);
                 }
-                if (!state.updateCancelFlag.load() && IsWindow(hwnd)) {
+                if (!state.updateCancelCtx.IsCancelled() && IsWindow(hwnd)) {
                     PostMessageW(hwnd, kMsgDownloadProgress, 0, 0);
                 }
             },
@@ -3185,7 +3283,7 @@ void StartUpdateDownloadAsync(HWND hwnd, QuickActionState& state, const std::wst
             state.downloadErrorText = std::move(err);
         }
         state.updateTaskRunning.store(false);
-        if (!state.updateCancelFlag.load() && IsWindow(hwnd)) {
+        if (!state.updateCancelCtx.IsCancelled() && IsWindow(hwnd)) {
             PostMessageW(hwnd, kMsgDownloadDone, 0, 0);
         }
     });
@@ -3230,21 +3328,14 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (state && hdc && state->tabPageBgBrush) {
             RECT clientRc{};
             GetClientRect(hwnd, &clientRc);
-            FillRect(hdc, &state->contentPaneRect, state->tabPageBgBrush);
-            HBRUSH borderBr = CreateSolidBrush(RGB(224, 224, 224));
-            if (borderBr) {
-                FrameRect(hdc, &state->contentPaneRect, borderBr);
-                DeleteObject(borderBr);
-            }
-            const int saved = SaveDC(hdc);
-            ExcludeClipRect(
-                hdc,
-                state->contentPaneRect.left,
-                state->contentPaneRect.top,
-                state->contentPaneRect.right,
-                state->contentPaneRect.bottom);
             FillRect(hdc, &clientRc, GetSysColorBrush(COLOR_BTNFACE));
-            RestoreDC(hdc, saved);
+            DrawRoundedCard(
+                hdc,
+                state->contentPaneRect,
+                state->tabPageBgColor,
+                kContentCardBorderColor,
+                state->Scale(kContentCardRadiusPx),
+                true);
             return 1;
         }
         break;
@@ -3254,11 +3345,13 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
         if (state && hdc) {
-            HBRUSH borderBr = CreateSolidBrush(RGB(224, 224, 224));
-            if (borderBr) {
-                FrameRect(hdc, &state->contentPaneRect, borderBr);
-                DeleteObject(borderBr);
-            }
+            DrawRoundedCard(
+                hdc,
+                state->contentPaneRect,
+                state->tabPageBgColor,
+                kContentCardBorderColor,
+                state->Scale(kContentCardRadiusPx),
+                false);
         }
         EndPaint(hwnd, &ps);
         return 0;
@@ -3519,7 +3612,7 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return TRUE;
         }
 
-        // タブ 7: UClock についてのアプリアイコン描画
+        // タブ 8: UClock についてのアプリアイコン描画
         if (dis->CtlID == kIdAboutIconBox) {
             FillRect(dis->hDC, &dis->rcItem, state->tabPageBgBrush);
             if (state->aboutBigIcon) {
@@ -3681,6 +3774,12 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             const int ctrlId = GetDlgCtrlID(ctrl);
             if (ctrlId == kIdAboutOpenGitHubBtn) {
                 SetTextColor(hdc, RGB(0, 102, 204));
+                SetBkMode(hdc, TRANSPARENT);
+                SetBkColor(hdc, state->tabPageBgColor);
+                return reinterpret_cast<LRESULT>(state->tabPageBgBrush);
+            }
+            if (ctrlId == kIdAboutVersionLabel || ctrlId == kIdAboutDescLabel) {
+                SetTextColor(hdc, RGB(96, 96, 96));
                 SetBkMode(hdc, TRANSPARENT);
                 SetBkColor(hdc, state->tabPageBgColor);
                 return reinterpret_cast<LRESULT>(state->tabPageBgBrush);
@@ -3954,6 +4053,8 @@ void RunQuickActionUiThread(
     icc.dwSize = sizeof(icc);
     icc.dwICC = ICC_STANDARD_CLASSES;
     InitCommonControlsEx(&icc);
+
+    ScopedGdiplus gdiplusGuard;
 
     HICON hBigIcon = static_cast<HICON>(LoadImageW(
         hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,

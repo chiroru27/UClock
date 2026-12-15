@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(UClock VERSION 1.3.1 LANGUAGES C CXX)
+project(UClock VERSION 1.3.2 LANGUAGES C CXX)
 
 # Windows / MSVC 環境向け設定
 if(NOT WIN32)
@@ -136,6 +136,7 @@ target_link_libraries(UClock PRIVATE
     ole32
     user32
     gdi32
+    gdiplus
     comctl32
     comdlg32
     uxtheme

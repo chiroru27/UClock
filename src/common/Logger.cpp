@@ -1,6 +1,7 @@
 #include "common/Logger.h"
 
 #include <windows.h>
+#include <cwchar>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -89,11 +90,16 @@ void Logger::Write(const wchar_t* level, const std::wstring& message) {
     // デバッガ（DebugView 等）には常に出力
     OutputDebugStringW(line.c_str());
 
-    if (!g_logEnabled || g_logPath.empty()) {
+    // 重大エラー（ERROR）は EnableLog=0 でもトラブル調査用に uclock.log へ必ず出力する
+    const bool isError = (level && std::wcscmp(level, L"ERROR") == 0);
+    if ((!g_logEnabled && !isError) || g_logPath.empty()) {
         return;
     }
 
     try {
+        if (!g_logEnabled && isError) {
+            TrimLogIfOversized(g_logPath);
+        }
         std::ofstream ofs(g_logPath, std::ios::binary | std::ios::app);
         if (ofs.is_open()) {
             const std::string utf8 = WideToUtf8(line);
