@@ -1,6 +1,7 @@
 #include "core/ClockVisualControllerHelpers.h"
 #include "core/ContextMenuHandler.h"
 #include "common/ClockFormatter.h"
+#include "common/ColorFormat.h"
 #include "common/StartupManager.h"
 
 #include <shellapi.h>
@@ -146,7 +147,8 @@ void ClockVisualController::ShowContextMenuOnUiThread(
         }
     }
 
-    // スポイトサブメニュー用のカラーパレット 5 色を構築
+    // スポイトサブメニュー用のカラーパレット 5 色を構築（表示は選択中のコピー書式に合わせる）
+    const EyedropperColorFormat copyFmt = ParseEyedropperColorFormat(cfgSnap.eyedropperCopyFormat);
     for (int i = 0; i < kColorPaletteSlots; ++i) {
         ContextMenuPaletteEntry pe;
         uint32_t rgb = 0;
@@ -154,7 +156,7 @@ void ClockVisualController::ShowContextMenuOnUiThread(
         if (TryParseHexColorRgb(hex, rgb)) {
             pe.hasColor = true;
             pe.rgb24 = rgb;
-            pe.hexText = hex;
+            pe.hexText = FormatColorValue(rgb, copyFmt);
         }
         cbs.paletteItems[static_cast<size_t>(i)] = std::move(pe);
     }

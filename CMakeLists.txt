@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(UClock VERSION 1.3.2 LANGUAGES C CXX)
+project(UClock VERSION 1.4.0 LANGUAGES C CXX)
 
 # Windows / MSVC 環境向け設定
 if(NOT WIN32)
@@ -24,6 +24,8 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
 # 共通コンパイル定義・オプション
 add_library(uclock_common STATIC
+    src/common/ColorFormat.h
+    src/common/ColorFormat.cpp
     src/common/Config.h
     src/common/Config.cpp
     src/common/ClockFormatter.h
@@ -133,10 +135,13 @@ add_executable(UClock WIN32
 
 target_link_libraries(UClock PRIVATE
     uclock_common
+    windowsapp
     ole32
     user32
     gdi32
     gdiplus
+    d3d11
+    dxgi
     comctl32
     comdlg32
     uxtheme

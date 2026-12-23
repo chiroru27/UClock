@@ -1,4 +1,5 @@
 #include "common/Config.h"
+#include "common/ColorFormat.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -342,6 +343,9 @@ UClockConfig ConfigManager::Load(const std::wstring& iniPath) {
         1440);
     cfg.eyedropperAutoCopy = (GetInt(ini, L"QuickAction", L"EyedropperAutoCopy", 1) != 0);
     cfg.eyedropperLoop = (GetInt(ini, L"QuickAction", L"EyedropperLoop", 0) != 0);
+    cfg.eyedropperShowMagnifier = (GetInt(ini, L"QuickAction", L"EyedropperShowMagnifier", 0) != 0);
+    cfg.eyedropperCopyFormat = NormalizeEyedropperColorFormat(
+        GetStr(ini, L"QuickAction", L"EyedropperCopyFormat", cfg.eyedropperCopyFormat));
     for (int i = 0; i < kColorPaletteSlots; ++i) {
         const std::wstring key = L"ColorPalette" + std::to_wstring(i + 1);
         cfg.colorPalette[static_cast<size_t>(i)] =
@@ -448,6 +452,10 @@ bool ConfigManager::Save(const std::wstring& iniPath, const UClockConfig& cfg) {
         << L"EyedropperAutoCopy=" << (cfg.eyedropperAutoCopy ? 1 : 0) << L"\r\n"
         << L"; スポイトのパレット末尾から先頭へループする (1=ループ / 0=末尾で停止)\r\n"
         << L"EyedropperLoop=" << (cfg.eyedropperLoop ? 1 : 0) << L"\r\n"
+        << L"; スポイト時に標準で拡大鏡を表示する (0=Shift押下中のみ表示 / 1=常時表示)\r\n"
+        << L"EyedropperShowMagnifier=" << (cfg.eyedropperShowMagnifier ? 1 : 0) << L"\r\n"
+        << L"; スポイトのコピー書式 (Hex / HexLiteral / Rgb / Hsl / Hsv / CssModernRgb)\r\n"
+        << L"EyedropperCopyFormat=" << NormalizeEyedropperColorFormat(cfg.eyedropperCopyFormat) << L"\r\n"
         << L"; スポイトのカラーパレット（5色: #RRGGBB または空欄）\r\n";
 
     for (int i = 0; i < kColorPaletteSlots; ++i) {

@@ -200,6 +200,15 @@ void UClockTapSite::WorkerThreadMain() {
         treeService = m_visualTreeService;
     }
 
+    // SetSite が確実に S_OK を返して InitializeXamlDiagnosticsEx のハンドシェイクが完了した後に
+    // AdviseVisualTreeChange を呼ぶ（2 回目以降の高速再注入時の競合を防ぐ）
+    if (!m_stopMonitor.load()) {
+        Sleep(80);
+    }
+    if (m_stopMonitor.load()) {
+        return;
+    }
+
     bool ready = false;
 
     // 第 1 ルート: XAML ビジュアルツリー変更通知の購読
@@ -480,28 +489,40 @@ void UClockTapSite::ShutdownAndRestore() {
 
     m_stopMonitor.store(true);
 
+    // 1. まず時計側の XAML 復元・タイマー停止・イベント解除を完了させる
     std::shared_ptr<ClockVisualController> controller;
-    winrt::com_ptr<IVisualTreeService> treeService;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         controller = std::move(m_controller);
+    }
+    if (controller) {
+        controller->ShutdownAndRestore();
+    }
+
+    // 2. XAML 診断インターフェースが有効な間に UnadviseVisualTreeChange を呼び、完了後に COM 参照を解放する
+    winrt::com_ptr<IVisualTreeService> treeService;
+    winrt::com_ptr<IXamlDiagnostics> diag;
+    winrt::com_ptr<IUnknown> site;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
         treeService = std::move(m_visualTreeService);
-        m_xamlDiagnostics = nullptr;
-        m_site = nullptr;
+        diag = std::move(m_xamlDiagnostics);
+        site = std::move(m_site);
     }
 
     try {
         if (treeService && m_visualTreeAdvised.exchange(false)) {
-            treeService->UnadviseVisualTreeChange(
+            const HRESULT unadviseHr = treeService->UnadviseVisualTreeChange(
                 static_cast<IVisualTreeServiceCallback2*>(this));
+            Logger::Info(L"UnadviseVisualTreeChange 完了: hr=" + FormatHr(unadviseHr));
         }
     } catch (...) {
         // 解除時例外は無視して続行
     }
 
-    if (controller) {
-        controller->ShutdownAndRestore();
-    }
+    treeService = nullptr;
+    diag = nullptr;
+    site = nullptr;
 
     // ローダーへクリーンアップ完了を通知
     SignalNamedEvent(ipc::kCleanupDoneEventName);

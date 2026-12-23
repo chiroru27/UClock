@@ -841,6 +841,8 @@ int WINAPI wWinMain(
                         eyeParams.slotIndex = std::clamp(static_cast<int>(reqSt.eyedropperSlotIndex), 0, uclock::kColorPaletteSlots - 1);
                         eyeParams.autoCopyOnPick = (reqSt.eyedropperAutoCopy != 0);
                         eyeParams.loopPalette = (reqSt.eyedropperLoop != 0);
+                        eyeParams.showMagnifierByDefault = (reqSt.eyedropperShowMagnifier != 0);
+                        eyeParams.copyFormat = uclock::EyedropperColorFormatFromInt(reqSt.eyedropperCopyFormat);
                         eyeParams.wheelEnterDir = reqSt.eyedropperWheelEnterDir;
                         if (reqSt.clockRectRight > reqSt.clockRectLeft && reqSt.clockRectBottom > reqSt.clockRectTop) {
                             eyeParams.hasClockRect = true;

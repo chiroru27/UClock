@@ -70,7 +70,7 @@ constexpr wchar_t kTouchpadWheelEventName[] = L"Local\\UClock_TouchpadWheel_Even
 constexpr wchar_t kWindowPinResultEventName[] = L"Local\\UClock_WindowPinResult_Event_v1";
 
 // コアDLL ⇔ ローダー間の軽量状態受け渡し用共有メモリ
-constexpr wchar_t kSharedActionStateMapName[] = L"Local\\UClock_SharedActionState_v13";
+constexpr wchar_t kSharedActionStateMapName[] = L"Local\\UClock_SharedActionState_v14";
 
 enum class LoaderCommandKind : int32_t {
     None = 0,
@@ -99,6 +99,8 @@ struct SharedActionState {
     int32_t eyedropperSlotIndex;     // 0..4（初期選択中のパレット番号）
     int32_t eyedropperAutoCopy;      // 1=取得時に自動コピー, 0=パレット保存のみ
     int32_t eyedropperLoop;          // 1=末尾から先頭へループ, 0=末尾で停止
+    int32_t eyedropperShowMagnifier; // 1=標準で拡大鏡を表示, 0=Shift 押下中のみ表示
+    int32_t eyedropperCopyFormat;    // EyedropperColorFormat (0..5)
     int32_t eyedropperWheelEnterDir; // +1=上スクロール開始, -1=下スクロール開始, 0=その他
     int32_t clockRectLeft;
     int32_t clockRectTop;

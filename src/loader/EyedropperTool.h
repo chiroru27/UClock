@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/ColorFormat.h"
+
 #include <windows.h>
 #include <array>
 #include <cstdint>
@@ -20,6 +22,8 @@ struct EyedropperStartParams {
     int slotIndex = 0;         // 0..4（初期選択スロット）
     bool autoCopyOnPick = true;
     bool loopPalette = false;  // パレット 5 からさらに回したときにパレット 1 へループする
+    bool showMagnifierByDefault = false; // 標準で拡大鏡を表示する（OFF 時は Shift 押下中のみ表示）
+    EyedropperColorFormat copyFormat = EyedropperColorFormat::Hex; // クリップボードコピー＆表示書式
     int wheelEnterDir = 0;     // +1=上スクロール開始, -1=下スクロール開始, 0=その他
     bool hasClockRect = false;
     RECT clockRect{};          // スクリーン物理座標の時計領域（例外エリア）

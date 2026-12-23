@@ -383,6 +383,8 @@ inline void SendStartEyedropperToLoader(
     int slotIndex,
     bool autoCopy,
     bool loopPalette,
+    bool showMagnifier,
+    int32_t copyFormat,
     int wheelEnterDir,
     bool hasClockRect,
     const RECT& clockRect,
@@ -391,6 +393,8 @@ inline void SendStartEyedropperToLoader(
         st->eyedropperSlotIndex = std::clamp(slotIndex, 0, kColorPaletteSlots - 1);
         st->eyedropperAutoCopy = autoCopy ? 1 : 0;
         st->eyedropperLoop = loopPalette ? 1 : 0;
+        st->eyedropperShowMagnifier = showMagnifier ? 1 : 0;
+        st->eyedropperCopyFormat = copyFormat;
         st->eyedropperWheelEnterDir = wheelEnterDir;
         if (hasClockRect) {
             st->clockRectLeft = clockRect.left;

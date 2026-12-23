@@ -4,6 +4,7 @@
 #include "loader/ShortcutExecutor.h"
 #include "loader/UpdateChecker.h"
 #include "common/ClockFormatter.h"
+#include "common/ColorFormat.h"
 #include "common/Config.h"
 #include "common/IpcProtocol.h"
 #include "common/Logger.h"
@@ -287,6 +288,8 @@ constexpr int kIdEyedropperAutoCopyCheck = 3540;
 constexpr int kIdMenuShowEyedropperCheck = 3541;
 constexpr int kIdPaletteClearAllBtn = 3542;
 constexpr int kIdEyedropperLoopCheck = 3543;
+constexpr int kIdEyedropperCopyFormatCombo = 3544;
+constexpr int kIdEyedropperShowMagnifierCheck = 3545;
 
 // 下部共通
 constexpr int kIdResetBtn = 3601;
@@ -1392,10 +1395,18 @@ void UpdateAccentUi(HWND hwnd, QuickActionState& state) {
 }
 
 void UpdatePaletteUi(HWND hwnd, const QuickActionState& state) {
+    EyedropperColorFormat copyFmt = EyedropperColorFormat::Hex;
+    if (HWND fmtCombo = GetDlgItem(hwnd, kIdEyedropperCopyFormatCombo)) {
+        const LRESULT fmtSel = SendMessageW(fmtCombo, CB_GETCURSEL, 0, 0);
+        if (fmtSel != CB_ERR) {
+            copyFmt = EyedropperColorFormatFromInt(static_cast<int32_t>(fmtSel));
+        }
+    }
     for (int i = 0; i < kColorPaletteSlots; ++i) {
         const std::wstring& hex = state.paletteHex[static_cast<size_t>(i)];
         const bool hasColor = !hex.empty();
-        SetWindowTextW(GetDlgItem(hwnd, kIdPaletteHexBase + i), hasColor ? hex.c_str() : L"未登録");
+        const std::wstring disp = hasColor ? FormatColorValueFromHex(hex, copyFmt) : L"未登録";
+        SetWindowTextW(GetDlgItem(hwnd, kIdPaletteHexBase + i), disp.c_str());
         HWND copyBtn = GetDlgItem(hwnd, kIdPaletteCopyBase + i);
         if (copyBtn) {
             EnableWindow(copyBtn, hasColor ? TRUE : FALSE);
@@ -2035,7 +2046,12 @@ void PopulateFromConfig(HWND hwnd, QuickActionState& state, const UClockConfig& 
 
     // タブ 6: スポイト
     state.paletteHex = cfg.colorPalette;
+    if (HWND fmtCombo = GetDlgItem(hwnd, kIdEyedropperCopyFormatCombo)) {
+        const int fmtIdx = static_cast<int>(ParseEyedropperColorFormat(cfg.eyedropperCopyFormat));
+        SendMessageW(fmtCombo, CB_SETCURSEL, static_cast<WPARAM>(fmtIdx), 0);
+    }
     SendMessageW(GetDlgItem(hwnd, kIdEyedropperAutoCopyCheck), BM_SETCHECK, cfg.eyedropperAutoCopy ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(GetDlgItem(hwnd, kIdEyedropperShowMagnifierCheck), BM_SETCHECK, cfg.eyedropperShowMagnifier ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(hwnd, kIdEyedropperLoopCheck), BM_SETCHECK, cfg.eyedropperLoop ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(hwnd, kIdMenuShowEyedropperCheck), BM_SETCHECK, cfg.menuShowEyedropper ? BST_CHECKED : BST_UNCHECKED, 0);
 
@@ -2116,7 +2132,12 @@ void ResetActiveTabToDefaults(HWND hwnd, QuickActionState& state) {
         KillTimer(hwnd, kPaletteCopyFeedbackTimerId);
         state.copiedPaletteFeedbackIdx = -1;
         state.paletteHex = defCfg.colorPalette;
+        if (HWND fmtCombo = GetDlgItem(hwnd, kIdEyedropperCopyFormatCombo)) {
+            const int fmtIdx = static_cast<int>(ParseEyedropperColorFormat(defCfg.eyedropperCopyFormat));
+            SendMessageW(fmtCombo, CB_SETCURSEL, static_cast<WPARAM>(fmtIdx), 0);
+        }
         SendMessageW(GetDlgItem(hwnd, kIdEyedropperAutoCopyCheck), BM_SETCHECK, defCfg.eyedropperAutoCopy ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(GetDlgItem(hwnd, kIdEyedropperShowMagnifierCheck), BM_SETCHECK, defCfg.eyedropperShowMagnifier ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(GetDlgItem(hwnd, kIdEyedropperLoopCheck), BM_SETCHECK, defCfg.eyedropperLoop ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(GetDlgItem(hwnd, kIdMenuShowEyedropperCheck), BM_SETCHECK, defCfg.menuShowEyedropper ? BST_CHECKED : BST_UNCHECKED, 0);
         break;
@@ -2291,7 +2312,13 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
 
     // タブ 6: スポイト
     cfg.colorPalette = state.paletteHex;
+    {
+        const LRESULT fmtSel = SendMessageW(GetDlgItem(hwnd, kIdEyedropperCopyFormatCombo), CB_GETCURSEL, 0, 0);
+        cfg.eyedropperCopyFormat = EyedropperColorFormatToIniName(
+            EyedropperColorFormatFromInt(static_cast<int32_t>(fmtSel)));
+    }
     cfg.eyedropperAutoCopy = (SendMessageW(GetDlgItem(hwnd, kIdEyedropperAutoCopyCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
+    cfg.eyedropperShowMagnifier = (SendMessageW(GetDlgItem(hwnd, kIdEyedropperShowMagnifierCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.eyedropperLoop = (SendMessageW(GetDlgItem(hwnd, kIdEyedropperLoopCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.menuShowEyedropper = (SendMessageW(GetDlgItem(hwnd, kIdMenuShowEyedropperCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
 
@@ -2906,13 +2933,13 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         int y = pageY;
         const int gx = pageX;
         const int gw = pageW;
-        const int ix = gx + S(14);
 
         AddToTab(kTabEyedropper, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"カラーパレット（5色・丸をクリックして色を変更）",
             BS_GROUPBOX, 0, gx, y, gw, S(138), 0, state.uiFont));
 
-        const int innerW = gw - S(28);
+        const int palPadX = S(6);
+        const int innerW = gw - palPadX * 2;
         const int colW = innerW / kColorPaletteSlots;
         const int orbSz = S(34);
         const int orbY = y + S(22);
@@ -2922,7 +2949,7 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         const int btnW = S(50);
 
         for (int i = 0; i < kColorPaletteSlots; ++i) {
-            const int cellX = ix + i * colW;
+            const int cellX = gx + palPadX + i * colW;
             const int orbX = cellX + (colW - orbSz) / 2;
             const int btnX = cellX + (colW - btnW) / 2;
 
@@ -2933,7 +2960,7 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
 
             AddToTab(kTabEyedropper, CreateChild(
                 hwnd, state.hInstance, L"STATIC", L"未登録",
-                SS_CENTER, 0,
+                SS_CENTER | SS_ENDELLIPSIS | SS_NOPREFIX, 0,
                 cellX, hexY, colW, S(16), kIdPaletteHexBase + i, state.helpFont));
 
             AddToTab(kTabEyedropper, CreateChild(
@@ -2950,14 +2977,41 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         y += S(146);
 
         AddToTab(kTabEyedropper, CreateChild(
-            hwnd, state.hInstance, L"BUTTON",
-            L"色を取得したときに自動でクリップボードへコピーする",
-            BS_AUTOCHECKBOX | WS_TABSTOP, 0,
-            pageX + S(4), y, pageW - S(118), S(22), kIdEyedropperAutoCopyCheck, state.uiFont));
+            hwnd, state.hInstance, L"STATIC", L"カラーコードの形式:",
+            SS_LEFT, 0,
+            pageX + S(4), y + S(4), S(124), S(20), 0, state.uiFont));
+        HWND fmtCombo = AddToTab(kTabEyedropper, CreateChild(
+            hwnd, state.hInstance, L"COMBOBOX", L"",
+            CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0,
+            pageX + S(130), y, S(236), S(200), kIdEyedropperCopyFormatCombo, state.uiFont));
+        if (fmtCombo) {
+            for (int i = 0; i < kEyedropperColorFormatCount; ++i) {
+                SendMessageW(
+                    fmtCombo,
+                    CB_ADDSTRING,
+                    0,
+                    reinterpret_cast<LPARAM>(EyedropperColorFormatDisplayLabel(EyedropperColorFormatFromInt(i))));
+            }
+            SendMessageW(fmtCombo, CB_SETCURSEL, 0, 0);
+        }
         AddToTab(kTabEyedropper, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"すべてクリア",
             BS_PUSHBUTTON | WS_TABSTOP, 0,
-            pageX + pageW - S(104), y - S(1), S(104), S(24), kIdPaletteClearAllBtn, state.uiFont));
+            pageX + pageW - S(104), y, S(104), S(24), kIdPaletteClearAllBtn, state.uiFont));
+
+        y += S(32);
+        AddToTab(kTabEyedropper, CreateChild(
+            hwnd, state.hInstance, L"BUTTON",
+            L"色を取得したときに自動でクリップボードへコピーする",
+            BS_AUTOCHECKBOX | WS_TABSTOP, 0,
+            pageX + S(4), y, pageW - S(8), S(22), kIdEyedropperAutoCopyCheck, state.uiFont));
+
+        y += S(26);
+        AddToTab(kTabEyedropper, CreateChild(
+            hwnd, state.hInstance, L"BUTTON",
+            L"標準で拡大鏡を表示する",
+            BS_AUTOCHECKBOX | WS_TABSTOP, 0,
+            pageX + S(4), y, pageW - S(8), S(22), kIdEyedropperShowMagnifierCheck, state.uiFont));
 
         y += S(26);
         AddToTab(kTabEyedropper, CreateChild(
@@ -2977,7 +3031,7 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         AddToTab(kTabEyedropper, CreateChild(
             hwnd, state.hInstance, L"STATIC",
             L"※ スポイト方向へスクロールすると自動で抽出モードになり、ホイールでパレット 1〜5 を切替できます。\r\n"
-            L"※ 画面クリックで選択中パレットへ上書き、時計クリックで既存色をコピーします（右クリック/Esc/逆戻しで中止）。",
+            L"※ 抽出中に Shift キーを押している間は拡大鏡を表示します（画面クリックで上書き・時計クリックでコピー）。",
             SS_LEFT, 0, pageX + S(4), y, pageW - S(8), S(40), 0, state.helpFont));
     }
 
@@ -3887,16 +3941,26 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
 
+        // カラーコード形式の変更 -> パレット表示を即座に選択書式へ変換
+        if (id == kIdEyedropperCopyFormatCombo && code == CBN_SELCHANGE) {
+            if (!state->suppressChangeEvents) {
+                UpdatePaletteUi(hwnd, *state);
+            }
+            return 0;
+        }
         // パレット色見本クリック -> カラーチャートで色を設定
         if (id >= kIdPaletteSwatchBase && id < kIdPaletteSwatchBase + kColorPaletteSlots && code == STN_CLICKED) {
             OpenPaletteSlotColorPicker(hwnd, *state, id - kIdPaletteSwatchBase);
             return 0;
         }
-        // パレット個別コピー
+        // パレット個別コピー（選択中のコピー書式へ変換してコピー）
         if (id >= kIdPaletteCopyBase && id < kIdPaletteCopyBase + kColorPaletteSlots && code == BN_CLICKED) {
             const int idx = id - kIdPaletteCopyBase;
             const std::wstring& hex = state->paletteHex[static_cast<size_t>(idx)];
-            if (!hex.empty() && CopyUnicodeToClipboard(hwnd, hex)) {
+            const LRESULT fmtSel = SendMessageW(GetDlgItem(hwnd, kIdEyedropperCopyFormatCombo), CB_GETCURSEL, 0, 0);
+            const EyedropperColorFormat copyFmt = EyedropperColorFormatFromInt(static_cast<int32_t>(fmtSel));
+            const std::wstring formatted = FormatColorValueFromHex(hex, copyFmt);
+            if (!hex.empty() && CopyUnicodeToClipboard(hwnd, formatted)) {
                 state->copiedPaletteFeedbackIdx = idx;
                 UpdatePaletteUi(hwnd, *state);
                 SetTimer(hwnd, kPaletteCopyFeedbackTimerId, 1000, nullptr);

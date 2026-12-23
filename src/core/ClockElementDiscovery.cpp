@@ -1309,17 +1309,20 @@ void ClockVisualController::TryAttachElementOnUiThread(
         binding->textChangedCallbackToken = primary.RegisterPropertyChangedCallback(
             controls::TextBlock::TextProperty(),
             [weakSelf, weakBinding](const xaml::DependencyObject&, const xaml::DependencyProperty&) {
-                auto self = weakSelf.lock();
-                auto b = weakBinding.lock();
-                if (!self || !b || self->m_shuttingDown.load() || b->isApplyingText) {
-                    return;
+                try {
+                    auto self = weakSelf.lock();
+                    auto b = weakBinding.lock();
+                    if (!self || !b || self->m_shuttingDown.load() || b->isApplyingText) {
+                        return;
+                    }
+                    UClockConfig latestCfg;
+                    {
+                        std::lock_guard<std::mutex> lock(self->m_mutex);
+                        latestCfg = self->m_config;
+                    }
+                    self->UpdateClockTextOnly(*b, latestCfg);
+                } catch (...) {
                 }
-                UClockConfig latestCfg;
-                {
-                    std::lock_guard<std::mutex> lock(self->m_mutex);
-                    latestCfg = self->m_config;
-                }
-                self->UpdateClockTextOnly(*b, latestCfg);
             });
 
         // 右クリックイベントをフック（handledEventsToo=true で確実に取得し純正メニューを抑制）
@@ -1327,36 +1330,42 @@ void ClockVisualController::TryAttachElementOnUiThread(
             [weakSelf, weakBinding](
                 const winrt::Windows::Foundation::IInspectable&,
                 const input::RightTappedRoutedEventArgs& args) {
-                auto self = weakSelf.lock();
-                auto b = weakBinding.lock();
-                if (!self || !b || self->m_shuttingDown.load()) {
-                    return;
-                }
-                args.Handled(true);
-
-                POINT cursorPt{};
-                GetCursorPos(&cursorPt);
-
-                winrt::Windows::Foundation::Point localPos{};
-                bool hasLocalPos = false;
-                if (auto targetEl = b->eventTarget.get()) {
-                    try {
-                        localPos = args.GetPosition(targetEl);
-                        hasLocalPos = true;
-                    } catch (...) {
+                try {
+                    auto self = weakSelf.lock();
+                    auto b = weakBinding.lock();
+                    if (!self || !b || self->m_shuttingDown.load()) {
+                        return;
                     }
-                }
+                    args.Handled(true);
 
-                // RightTapped 完了直後に Windows 11 純正 XAML MenuFlyout を表示
-                auto disp = b->dispatcher;
-                if (disp) {
-                    disp.RunAsync(coreui::CoreDispatcherPriority::Low, [weakSelf, weakBinding, cursorPt, localPos, hasLocalPos]() {
-                        auto s = weakSelf.lock();
-                        auto bindingObj = weakBinding.lock();
-                        if (s && bindingObj) {
-                            s->ShowContextMenuOnUiThread(bindingObj, cursorPt, localPos, hasLocalPos);
+                    POINT cursorPt{};
+                    GetCursorPos(&cursorPt);
+
+                    winrt::Windows::Foundation::Point localPos{};
+                    bool hasLocalPos = false;
+                    if (auto targetEl = b->eventTarget.get()) {
+                        try {
+                            localPos = args.GetPosition(targetEl);
+                            hasLocalPos = true;
+                        } catch (...) {
                         }
-                    });
+                    }
+
+                    // RightTapped 完了直後に Windows 11 純正 XAML MenuFlyout を表示
+                    auto disp = b->dispatcher;
+                    if (disp) {
+                        disp.RunAsync(coreui::CoreDispatcherPriority::Low, [weakSelf, weakBinding, cursorPt, localPos, hasLocalPos]() {
+                            try {
+                                auto s = weakSelf.lock();
+                                auto bindingObj = weakBinding.lock();
+                                if (s && bindingObj) {
+                                    s->ShowContextMenuOnUiThread(bindingObj, cursorPt, localPos, hasLocalPos);
+                                }
+                            } catch (...) {
+                            }
+                        });
+                    }
+                } catch (...) {
                 }
             });
 
@@ -1368,9 +1377,12 @@ void ClockVisualController::TryAttachElementOnUiThread(
         // Windows 11 標準の ContextRequested（システムメニュー要求）も抑止し、UClock メニューとの競合を防ぐ
         binding->contextRequestedToken = clickTarget.ContextRequested(
             [weakSelf](const xaml::UIElement&, const input::ContextRequestedEventArgs& args) {
-                auto self = weakSelf.lock();
-                if (self && !self->m_shuttingDown.load()) {
-                    args.Handled(true);
+                try {
+                    auto self = weakSelf.lock();
+                    if (self && !self->m_shuttingDown.load()) {
+                        args.Handled(true);
+                    }
+                } catch (...) {
                 }
             });
 
@@ -1415,9 +1427,12 @@ void ClockVisualController::TryAttachElementOnUiThread(
             [weakSelf](
                 const winrt::Windows::Foundation::IInspectable&,
                 const input::PointerRoutedEventArgs&) {
-                auto self = weakSelf.lock();
-                if (!self || self->m_shuttingDown.load()) return;
-                self->HandlePointerEntered();
+                try {
+                    auto self = weakSelf.lock();
+                    if (!self || self->m_shuttingDown.load()) return;
+                    self->HandlePointerEntered();
+                } catch (...) {
+                }
             });
 
         clickTarget.AddHandler(
@@ -1430,9 +1445,12 @@ void ClockVisualController::TryAttachElementOnUiThread(
             [weakSelf](
                 const winrt::Windows::Foundation::IInspectable&,
                 const input::PointerRoutedEventArgs&) {
-                auto self = weakSelf.lock();
-                if (!self || self->m_shuttingDown.load()) return;
-                self->HandlePointerExited();
+                try {
+                    auto self = weakSelf.lock();
+                    if (!self || self->m_shuttingDown.load()) return;
+                    self->HandlePointerExited();
+                } catch (...) {
+                }
             });
 
         clickTarget.AddHandler(
@@ -1471,16 +1489,19 @@ void ClockVisualController::TryAttachElementOnUiThread(
             [weakSelf](
                 const winrt::Windows::Foundation::IInspectable&,
                 const input::DoubleTappedRoutedEventArgs& args) {
-                auto self = weakSelf.lock();
-                if (!self || self->m_shuttingDown.load()) return;
+                try {
+                    auto self = weakSelf.lock();
+                    if (!self || self->m_shuttingDown.load()) return;
 
-                UClockConfig latestCfg;
-                {
-                    std::lock_guard<std::mutex> lock(self->m_mutex);
-                    latestCfg = self->m_config;
+                    UClockConfig latestCfg;
+                    {
+                        std::lock_guard<std::mutex> lock(self->m_mutex);
+                        latestCfg = self->m_config;
+                    }
+                    self->HandleDoubleTapped(latestCfg);
+                    (void)args;
+                } catch (...) {
                 }
-                self->HandleDoubleTapped(latestCfg);
-                (void)args;
             });
 
         clickTarget.AddHandler(
@@ -1497,17 +1518,20 @@ void ClockVisualController::TryAttachElementOnUiThread(
             [weakSelf, weakBinding](
                 const winrt::Windows::Foundation::IInspectable&,
                 const winrt::Windows::Foundation::IInspectable&) {
-                auto self = weakSelf.lock();
-                auto b = weakBinding.lock();
-                if (!self || !b || self->m_shuttingDown.load()) {
-                    return;
+                try {
+                    auto self = weakSelf.lock();
+                    auto b = weakBinding.lock();
+                    if (!self || !b || self->m_shuttingDown.load()) {
+                        return;
+                    }
+                    UClockConfig latestCfg;
+                    {
+                        std::lock_guard<std::mutex> lock(self->m_mutex);
+                        latestCfg = self->m_config;
+                    }
+                    self->UpdateClockTextOnly(*b, latestCfg);
+                } catch (...) {
                 }
-                UClockConfig latestCfg;
-                {
-                    std::lock_guard<std::mutex> lock(self->m_mutex);
-                    latestCfg = self->m_config;
-                }
-                self->UpdateClockTextOnly(*b, latestCfg);
             });
         timer.Start();
         binding->timer = timer;

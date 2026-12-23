@@ -58,6 +58,8 @@ struct UClockConfig {
     int caffeineMaxMinutes = 60; // 0=無制限(∞), 30, 60(既定1時間), 120, 180, 240, 300
     bool eyedropperAutoCopy = true; // スポイト取得時に自動でクリップボードへコピー
     bool eyedropperLoop = false;    // スポイトのパレット末尾から先頭へループする（既定: false = 末尾で停止）
+    bool eyedropperShowMagnifier = false; // スポイト時に標準で拡大鏡を表示する（既定: false = Shift 押下中のみ表示）
+    std::wstring eyedropperCopyFormat = L"Hex"; // スポイトのコピー書式 (Hex / HexLiteral / Rgb / Hsl / Hsv / CssModernRgb)
     bool windowPinAllowMultiple = false; // 複数ウィンドウの同時ピン留めを許可（OFF=1件まで / ON=最大3件）
     std::array<std::wstring, kColorPaletteSlots> colorPalette{}; // カラーパレット 5 色 (#RRGGBB または空)
 

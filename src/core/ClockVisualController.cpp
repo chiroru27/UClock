@@ -112,6 +112,7 @@ void ClockVisualController::ApplyStyleAndText(ClockBinding& binding, const UCloc
 }
 
 void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UClockConfig& cfg) {
+    try {
     auto tb = binding.primaryTextBlock.get();
     if (!tb) return;
 
@@ -755,6 +756,29 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
     const bool textAlreadyMatches = (std::wstring_view(tb.Text()) == displayText);
     const bool isSteadyNormalNow = (!isTemporaryMode && !binding.largeTimerFontActive);
 
+    auto applyFixedSlotWidthForTextWidth = [&](const xaml::FrameworkElement& slotFe, double measuredTextW) {
+        if (!slotFe || measuredTextW <= 20.0) return;
+        binding.normalClockWidth = measuredTextW;
+        const double badgeSize = (cfg.fontSize > 0.0) ? std::clamp(cfg.fontSize + 1.5, 11.0, 18.0) : 13.0;
+        const double badgeReserveWidth = badgeSize + 5.0; // ストップウォッチアイコン実幅 + 右マージン 5px
+        const double userSideMargin = std::max(0.0, cfg.marginLeft) + std::max(0.0, cfg.marginRight);
+        const double slotPaddingH = GetHorizontalPadding(slotFe);
+        double hostMarginH = 0.0;
+        if (auto hostPanel = binding.hostStackPanel.get()) {
+            const auto hm = hostPanel.Margin();
+            hostMarginH = std::max(0.0, hm.Left) + std::max(0.0, hm.Right);
+        }
+        constexpr double kSidePaddingWidth = 4.0;   // 数字幅の微小揺れ吸収＋左右ゆとり
+        constexpr double kMinSlotWidthFloor = 68.0; // 短い書式でも 5 ドット／タイマーが崩れない下限幅
+        const double targetSlotW = std::max(
+            kMinSlotWidthFloor + slotPaddingH + hostMarginH,
+            binding.normalClockWidth + badgeReserveWidth + userSideMargin + slotPaddingH + hostMarginH + kSidePaddingWidth);
+        if (std::abs(binding.fixedSlotWidth - targetSlotW) > 0.5) {
+            binding.fixedSlotWidth = targetSlotW;
+            slotFe.MinWidth(targetSlotW);
+        }
+    };
+
     if (auto slotFe = binding.slotWidthContainer.get()) {
         // テキスト自体は常に自然幅のまま保ち、中央配置された StackPanel の幅として正確計測できるようにする
         if (tb.MinWidth() != binding.origMinWidth) {
@@ -764,25 +788,7 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
             if (binding.wasSteadyNormalClock && textAlreadyMatches) {
                 const double currentW = tb.ActualWidth();
                 if (currentW > 20.0) {
-                    binding.normalClockWidth = currentW;
-                    const double badgeSize = (cfg.fontSize > 0.0) ? std::clamp(cfg.fontSize + 1.5, 11.0, 18.0) : 13.0;
-                    const double badgeReserveWidth = badgeSize + 5.0; // ストップウォッチアイコン実幅 + 右マージン 5px
-                    const double userSideMargin = std::max(0.0, cfg.marginLeft) + std::max(0.0, cfg.marginRight);
-                    const double slotPaddingH = GetHorizontalPadding(slotFe);
-                    double hostMarginH = 0.0;
-                    if (auto hostPanel = binding.hostStackPanel.get()) {
-                        const auto hm = hostPanel.Margin();
-                        hostMarginH = std::max(0.0, hm.Left) + std::max(0.0, hm.Right);
-                    }
-                    constexpr double kSidePaddingWidth = 4.0;   // 数字幅の微小揺れ吸収＋左右ゆとり
-                    constexpr double kMinSlotWidthFloor = 68.0; // 短い書式でも 5 ドット／タイマーが崩れない下限幅
-                    const double targetSlotW = std::max(
-                        kMinSlotWidthFloor + slotPaddingH + hostMarginH,
-                        binding.normalClockWidth + badgeReserveWidth + userSideMargin + slotPaddingH + hostMarginH + kSidePaddingWidth);
-                    if (std::abs(binding.fixedSlotWidth - targetSlotW) > 0.5) {
-                        binding.fixedSlotWidth = targetSlotW;
-                        slotFe.MinWidth(targetSlotW);
-                    }
+                    applyFixedSlotWidthForTextWidth(slotFe, currentW);
                 }
             }
             binding.wasSteadyNormalClock = textAlreadyMatches;
@@ -831,6 +837,23 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
     binding.isApplyingText = true;
     tb.Text(winrt::hstring(displayText));
     binding.isApplyingText = false;
+
+    // 初回や書式変更直後は 1 秒待たずその場で Measure して最終幅を即設定し、起動直後の横幅ジャンプをなくす
+    if (isSteadyNormalNow && binding.fixedSlotWidth <= 20.0) {
+        if (auto slotFe = binding.slotWidthContainer.get()) {
+            tb.Measure(winrt::Windows::Foundation::Size{
+                std::numeric_limits<float>::infinity(),
+                std::numeric_limits<float>::infinity() });
+            const double measuredW = static_cast<double>(tb.DesiredSize().Width);
+            if (measuredW > 20.0) {
+                applyFixedSlotWidthForTextWidth(slotFe, measuredW);
+                binding.wasSteadyNormalClock = true;
+            }
+        }
+    }
+    } catch (...) {
+        // XAML 例外で explorer.exe を巻き込まないよう保護
+    }
 }
 
 void ClockVisualController::SetNativeToolTipsSuppressed(ClockBinding& binding, bool suppress) {
@@ -929,13 +952,19 @@ void ClockVisualController::RefreshAllBindingsOnUiThread() {
         if (binding->dispatcher.HasThreadAccess()) {
             UpdateClockTextOnly(*binding, cfg);
         } else {
-            binding->dispatcher.RunAsync(coreui::CoreDispatcherPriority::Normal, [weakSelf, binding, cfg]() {
-                if (auto self = weakSelf.lock()) {
-                    if (!self->m_shuttingDown.load()) {
-                        self->UpdateClockTextOnly(*binding, cfg);
+            try {
+                binding->dispatcher.RunAsync(coreui::CoreDispatcherPriority::Normal, [weakSelf, binding, cfg]() {
+                    try {
+                        if (auto self = weakSelf.lock()) {
+                            if (!self->m_shuttingDown.load()) {
+                                self->UpdateClockTextOnly(*binding, cfg);
+                            }
+                        }
+                    } catch (...) {
                     }
-                }
-            });
+                });
+            } catch (...) {
+            }
         }
     }
 }
@@ -1053,18 +1082,24 @@ void ClockVisualController::RestoreBindingOnUiThread(ClockBinding& binding) {
         SyncHintTooltip(L"");
 
         // 2.5 左側タイマーアイコンの撤去と親 StackPanel・固定幅スロットを原状回復
-        if (auto slotFe = binding.slotWidthContainer.get()) {
-            slotFe.MinWidth(binding.origSlotMinWidth);
+        auto savedSlotFe = binding.slotWidthContainer.get();
+        auto savedHostPanel = binding.hostStackPanel.get();
+        if (savedSlotFe) {
+            if (binding.origSlotMinWidth <= 0.0) {
+                savedSlotFe.ClearValue(xaml::FrameworkElement::MinWidthProperty());
+            } else {
+                savedSlotFe.MinWidth(binding.origSlotMinWidth);
+            }
         }
         binding.slotWidthContainer = nullptr;
         binding.fixedSlotWidth = 0.0;
 
-        if (auto hostPanel = binding.hostStackPanel.get()) {
+        if (savedHostPanel) {
             auto removeChildIfPresent = [&](const xaml::UIElement& el) {
                 if (!el) return;
                 uint32_t idx = 0;
-                if (hostPanel.Children().IndexOf(el, idx)) {
-                    hostPanel.Children().RemoveAt(idx);
+                if (savedHostPanel.Children().IndexOf(el, idx)) {
+                    savedHostPanel.Children().RemoveAt(idx);
                 }
             };
             removeChildIfPresent(binding.leftBadgeHost.get());
@@ -1072,9 +1107,9 @@ void ClockVisualController::RestoreBindingOnUiThread(ClockBinding& binding) {
             removeChildIfPresent(binding.chargeIconBlock.get());
 
             if (binding.changedPanelOrientation) {
-                hostPanel.Orientation(binding.origPanelOrientation);
-                hostPanel.HorizontalAlignment(binding.origPanelHorizontalAlignment);
-                hostPanel.Background(binding.origPanelBackground);
+                savedHostPanel.Orientation(binding.origPanelOrientation);
+                savedHostPanel.HorizontalAlignment(binding.origPanelHorizontalAlignment);
+                savedHostPanel.Background(binding.origPanelBackground);
                 binding.origPanelBackground = nullptr;
                 binding.changedPanelOrientation = false;
             }
@@ -1095,10 +1130,11 @@ void ClockVisualController::RestoreBindingOnUiThread(ClockBinding& binding) {
         binding.hostStackPanel = nullptr;
 
         // 3. メイン TextBlock のプロパティ監視解除＆原状回復
-        if (auto tb = binding.primaryTextBlock.get()) {
-            tb.Visibility(xaml::Visibility::Visible);
+        auto savedTb = binding.primaryTextBlock.get();
+        if (savedTb) {
+            savedTb.Visibility(xaml::Visibility::Visible);
             if (binding.textChangedCallbackToken != 0) {
-                tb.UnregisterPropertyChangedCallback(
+                savedTb.UnregisterPropertyChangedCallback(
                     controls::TextBlock::TextProperty(),
                     binding.textChangedCallbackToken);
                 binding.textChangedCallbackToken = 0;
@@ -1106,20 +1142,30 @@ void ClockVisualController::RestoreBindingOnUiThread(ClockBinding& binding) {
 
             binding.isApplyingText = true;
             if (binding.origFontFamily) {
-                tb.FontFamily(binding.origFontFamily);
+                savedTb.FontFamily(binding.origFontFamily);
             }
-            tb.FontSize(binding.origFontSize);
-            tb.LineStackingStrategy(binding.origLineStacking);
-            tb.LineHeight(binding.origLineHeight);
-            tb.MinWidth(binding.origMinWidth);
-            tb.Opacity(binding.origOpacity);
-            tb.FontWeight(binding.origFontWeight);
-            tb.TextTrimming(binding.origTextTrimming);
-            tb.TextWrapping(binding.origTextWrapping);
-            tb.TextAlignment(binding.origTextAlignment);
-            tb.VerticalAlignment(binding.origVerticalAlignment);
-            tb.Margin(binding.origMargin);
-            tb.Text(binding.origText);
+            savedTb.FontSize(binding.origFontSize);
+            savedTb.LineStackingStrategy(binding.origLineStacking);
+            savedTb.LineHeight(binding.origLineHeight);
+            if (binding.origMinWidth <= 0.0) {
+                savedTb.ClearValue(xaml::FrameworkElement::MinWidthProperty());
+            } else {
+                savedTb.MinWidth(binding.origMinWidth);
+            }
+            savedTb.Opacity(binding.origOpacity);
+            savedTb.FontWeight(binding.origFontWeight);
+            savedTb.TextTrimming(binding.origTextTrimming);
+            savedTb.TextWrapping(binding.origTextWrapping);
+            savedTb.TextAlignment(binding.origTextAlignment);
+            savedTb.VerticalAlignment(binding.origVerticalAlignment);
+            savedTb.Margin(binding.origMargin);
+
+            // 万一前回の異常終了等で 2 段テキストが origText に混入していた場合は標準の時刻表示 (HH:mm) へ安全復元
+            std::wstring restoreText(binding.origText.c_str());
+            if (restoreText.find(L'\n') != std::wstring::npos || restoreText.find(L'\r') != std::wstring::npos) {
+                restoreText = ClockFormatter::FormatNow(L"HH:nn", L"ja");
+            }
+            savedTb.Text(winrt::hstring(restoreText));
             binding.isApplyingText = false;
         }
 
@@ -1149,6 +1195,31 @@ void ClockVisualController::RestoreBindingOnUiThread(ClockBinding& binding) {
             binding.parentClipApplied = false;
         }
         binding.relaxedContainers.clear();
+
+        // 6. すべてのプロパティ復元後にレイアウトを再計測させ、広げた時計幅を元の幅へ確実に縮め直す
+        if (savedTb) {
+            savedTb.InvalidateMeasure();
+            savedTb.InvalidateArrange();
+        }
+        if (savedHostPanel) {
+            savedHostPanel.InvalidateMeasure();
+            savedHostPanel.InvalidateArrange();
+        }
+        if (savedSlotFe) {
+            savedSlotFe.InvalidateMeasure();
+            savedSlotFe.InvalidateArrange();
+            xaml::DependencyObject p = media::VisualTreeHelper::GetParent(savedSlotFe);
+            for (int depth = 0; depth < 3 && p; ++depth) {
+                if (auto pUi = p.try_as<xaml::UIElement>()) {
+                    pUi.InvalidateMeasure();
+                    pUi.InvalidateArrange();
+                }
+                p = media::VisualTreeHelper::GetParent(p);
+            }
+            savedSlotFe.UpdateLayout();
+        } else if (savedHostPanel) {
+            savedHostPanel.UpdateLayout();
+        }
     } catch (...) {
         // 復元中の例外は飲み込み explorer.exe の安定性を最優先
     }

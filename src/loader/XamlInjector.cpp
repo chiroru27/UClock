@@ -140,6 +140,21 @@ HRESULT XamlInjector::InjectTap(
     bool attachedReady = false;
 
     for (int attempt = 1; attempt <= maxRetries && !attachedReady; ++attempt) {
+        // リトライ中に explorer.exe が再起動して PID が変わった場合は最新 PID へ追従する
+        if (attempt > 1) {
+            const DWORD latestPid = FindTaskbarExplorerPid();
+            if (latestPid == 0) {
+                Sleep(1000);
+                continue;
+            }
+            if (latestPid != explorerPid) {
+                Logger::Info(
+                    L"explorer.exe の PID 変化を検出しました: " +
+                    std::to_wstring(explorerPid) + L" -> " + std::to_wstring(latestPid));
+                explorerPid = latestPid;
+            }
+        }
+
         Logger::Info(
             L"XAML TAP 注入を試行中 (" + std::to_wstring(attempt) + L"/" +
             std::to_wstring(maxRetries) + L") PID=" + std::to_wstring(explorerPid));

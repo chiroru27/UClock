@@ -1,6 +1,7 @@
 #include "core/ClockVisualControllerHelpers.h"
 #include "core/ContextMenuHandler.h"
 #include "common/ClockFormatter.h"
+#include "common/ColorFormat.h"
 
 #include <shellapi.h>
 #include <chrono>
@@ -101,16 +102,19 @@ void ClockVisualController::SetCaffeineEnabledWithDuration(bool enabled, int ove
 
 void ClockVisualController::CopyPaletteColor(int slotIndex) {
     std::wstring hexText;
+    std::wstring copyFormatStr;
     uint32_t rgb24 = 0;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         const int clamped = std::clamp(slotIndex, 0, kColorPaletteSlots - 1);
         hexText = m_config.colorPalette[static_cast<size_t>(clamped)];
+        copyFormatStr = m_config.eyedropperCopyFormat;
     }
     if (hexText.empty() || !TryParseHexColorRgb(hexText, rgb24)) {
         return;
     }
-    ContextMenuHandler::CopyTextToClipboard(hexText);
+    const std::wstring formattedCopy = FormatColorValue(rgb24, ParseEyedropperColorFormat(copyFormatStr));
+    ContextMenuHandler::CopyTextToClipboard(formattedCopy);
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_qa.dialMode = DialMode::Origin;
@@ -148,6 +152,8 @@ void ClockVisualController::RequestStartEyedropper(int slotIndex, bool hasClockE
         targetSlot,
         cfg.eyedropperAutoCopy,
         cfg.eyedropperLoop,
+        cfg.eyedropperShowMagnifier,
+        static_cast<int32_t>(ParseEyedropperColorFormat(cfg.eyedropperCopyFormat)),
         wheelEnterDir,
         validClockRc,
         clockRc,
@@ -691,27 +697,30 @@ void ClockVisualController::StartDeferredSingleClickTimerOnUiThread() {
         auto weakSelf = weak_from_this();
         std::weak_ptr<ClockBinding> weakBinding = targetBinding;
         dt.Tick([weakSelf, weakBinding](const auto&, const auto&) {
-            if (auto b = weakBinding.lock()) {
-                if (b->singleClickDelayTimer) {
-                    b->singleClickDelayTimer.Stop();
-                    b->singleClickDelayTimer = nullptr;
+            try {
+                if (auto b = weakBinding.lock()) {
+                    if (b->singleClickDelayTimer) {
+                        b->singleClickDelayTimer.Stop();
+                        b->singleClickDelayTimer = nullptr;
+                    }
                 }
-            }
-            auto self = weakSelf.lock();
-            if (!self || self->m_shuttingDown.load()) return;
+                auto self = weakSelf.lock();
+                if (!self || self->m_shuttingDown.load()) return;
 
-            bool shouldFireSingle = false;
-            {
-                std::lock_guard<std::mutex> lock(self->m_mutex);
-                if (self->m_qa.pendingSingleClick) {
-                    self->m_qa.pendingSingleClick = false;
-                    self->m_qa.pendingSingleClickTick = 0;
-                    shouldFireSingle = (self->m_qa.dialMode == DialMode::Origin);
+                bool shouldFireSingle = false;
+                {
+                    std::lock_guard<std::mutex> lock(self->m_mutex);
+                    if (self->m_qa.pendingSingleClick) {
+                        self->m_qa.pendingSingleClick = false;
+                        self->m_qa.pendingSingleClickTick = 0;
+                        shouldFireSingle = (self->m_qa.dialMode == DialMode::Origin);
+                    }
                 }
-            }
-            if (shouldFireSingle) {
-                // 220ms 以内に 2 回目のクリックが来なかったため通常の通知センター開閉を実行
-                SendExecuteShortcutToLoader(L"Win+N");
+                if (shouldFireSingle) {
+                    // 220ms 以内に 2 回目のクリックが来なかったため通常の通知センター開閉を実行
+                    SendExecuteShortcutToLoader(L"Win+N");
+                }
+            } catch (...) {
             }
         });
         targetBinding->singleClickDelayTimer = dt;
@@ -825,40 +834,43 @@ bool ClockVisualController::TryConsumeLeftMouseDown() {
     auto weakSelf = weak_from_this();
     auto executeAction = [weakSelf, cfg, mode, minutesToStart, snippetIdxToCopy, wasBlinking,
                           inspectDoubleClicked, originDoubleClicked, scheduleDeferredSingle]() {
-        auto self = weakSelf.lock();
-        if (!self || self->m_shuttingDown.load()) return;
+        try {
+            auto self = weakSelf.lock();
+            if (!self || self->m_shuttingDown.load()) return;
 
-        if (wasBlinking) {
-            self->StopDeferredSingleClickTimerOnUiThread();
-            self->RefreshAllBindingsOnUiThread();
-            return;
-        }
-        if (originDoubleClicked) {
-            self->StopDeferredSingleClickTimerOnUiThread();
-            self->HandleDoubleTapped(cfg);
-            return;
-        }
-        if (scheduleDeferredSingle) {
-            self->StartDeferredSingleClickTimerOnUiThread();
-            return;
-        }
-        if (mode == DialMode::SelectTimer && minutesToStart > 0) {
-            self->StartPomodoroTimer(minutesToStart);
-            return;
-        }
-        if (mode == DialMode::SelectSnippet) {
-            self->PerformCopySnippet(cfg, snippetIdxToCopy);
-            return;
-        }
-        if (mode == DialMode::ChargeAction) {
-            self->RefreshAllBindingsOnUiThread();
-            return;
-        }
-        if (mode == DialMode::SelectEyedropper) {
-            return;
-        }
-        if (mode == DialMode::InspectRemaining && inspectDoubleClicked) {
-            self->RequestConfirmOrCancelTimer(cfg);
+            if (wasBlinking) {
+                self->StopDeferredSingleClickTimerOnUiThread();
+                self->RefreshAllBindingsOnUiThread();
+                return;
+            }
+            if (originDoubleClicked) {
+                self->StopDeferredSingleClickTimerOnUiThread();
+                self->HandleDoubleTapped(cfg);
+                return;
+            }
+            if (scheduleDeferredSingle) {
+                self->StartDeferredSingleClickTimerOnUiThread();
+                return;
+            }
+            if (mode == DialMode::SelectTimer && minutesToStart > 0) {
+                self->StartPomodoroTimer(minutesToStart);
+                return;
+            }
+            if (mode == DialMode::SelectSnippet) {
+                self->PerformCopySnippet(cfg, snippetIdxToCopy);
+                return;
+            }
+            if (mode == DialMode::ChargeAction) {
+                self->RefreshAllBindingsOnUiThread();
+                return;
+            }
+            if (mode == DialMode::SelectEyedropper) {
+                return;
+            }
+            if (mode == DialMode::InspectRemaining && inspectDoubleClicked) {
+                self->RequestConfirmOrCancelTimer(cfg);
+            }
+        } catch (...) {
         }
     };
 
