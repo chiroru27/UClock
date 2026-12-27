@@ -15,9 +15,16 @@ public:
     // explorer.exe がロードしている XAML ランタイム DLL パスを検出
     static std::wstring DetectXamlRuntimeDllPath(DWORD explorerPid);
 
-    // InitializeXamlDiagnosticsEx を呼び出して TAP DLL を注入（リトライ付き）
-    static HRESULT InjectTap(
+    // 対象 explorer.exe に、今回注入する DLL とは別ファイル名（別ハッシュ）の
+    // 旧 UClockCore*.dll がロード済みかどうかを判定する
+    static bool HasConflictingCoreDllLoaded(
         DWORD explorerPid,
+        const std::wstring& targetCoreDllPath);
+
+    // InitializeXamlDiagnosticsEx を呼び出して TAP DLL を注入（リトライ付き）
+    // リトライ中に explorer.exe の PID が変化した場合は explorerPid を最新値へ更新して返す
+    static HRESULT InjectTap(
+        DWORD& explorerPid,
         const std::wstring& tapDllFullPath,
         int maxRetries = 15);
 };

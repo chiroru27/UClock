@@ -1,6 +1,7 @@
 #include "loader/QuickActionWindow.h"
 #include "loader/ChargeCalibratorDialog.h"
 #include "loader/ResourceIds.h"
+#include "loader/ShortcutCaptureDialog.h"
 #include "loader/ShortcutExecutor.h"
 #include "loader/UpdateChecker.h"
 #include "common/ClockFormatter.h"
@@ -272,7 +273,9 @@ constexpr int kIdSlotAddBase = 3230;    // 3230..3234
 constexpr int kIdSlotRemoveBase = 3240; // 3240..3244
 
 // タブ 3: ショートカット
-constexpr int kIdShortcutCombo = 3301;
+constexpr int kIdShortcutKeycaps = 3301;
+constexpr int kIdShortcutEditBtn = 3302;
+constexpr int kIdShortcutPresetCombo = 3303;
 constexpr int kIdMenuShowShortcutCheck = 3305;
 
 // タブ 4: カフェイン
@@ -727,6 +730,11 @@ struct QuickActionState {
     std::array<std::wstring, kColorPaletteSlots> paletteHex{};
     int copiedPaletteFeedbackIdx = -1;
 
+    // ショートカットタブ状態（手入力なし・キートップ＋専用入力ダイアログ）
+    std::wstring shortcutKeys = L"Win+Tab";
+    HFONT shortcutKeycapFont = nullptr;
+    bool shortcutEditHover = false;
+
     // アクセントカラー状態
     COLORREF cachedSystemAccent = RGB(0, 120, 212);
     COLORREF customAccentColor = RGB(0, 120, 212);
@@ -788,6 +796,7 @@ struct QuickActionState {
         }
         comboFontCache.clear();
         if (clockPreviewFont) DeleteObject(clockPreviewFont);
+        if (shortcutKeycapFont) DeleteObject(shortcutKeycapFont);
         if (aboutTitleFont) DeleteObject(aboutTitleFont);
         if (aboutLinkFont) DeleteObject(aboutLinkFont);
         if (aboutBigIcon) DestroyIcon(aboutBigIcon);
@@ -1550,15 +1559,32 @@ void SetActiveTabControlsVisible(HWND hwnd, QuickActionState& state, bool showAc
     }
 }
 
-void ClearShortcutComboSelection(HWND hwnd) {
-    if (HWND scCombo = GetDlgItem(hwnd, kIdShortcutCombo)) {
-        // MAKELPARAM(-1, 0) は子 EDIT へ 65535 として渡り全選択になることがあるため 0,0 で確実に選択解除する
-        SendMessageW(scCombo, CB_SETEDITSEL, 0, MAKELPARAM(0, 0));
-        COMBOBOXINFO cbi{};
-        cbi.cbSize = sizeof(cbi);
-        if (GetComboBoxInfo(scCombo, &cbi) && cbi.hwndItem && cbi.hwndItem != scCombo) {
-            SendMessageW(cbi.hwndItem, EM_SETSEL, 0, 0);
+void UpdateShortcutUi(HWND hwnd, QuickActionState& state) {
+    std::wstring norm = ShortcutExecutor::Normalize(state.shortcutKeys);
+    if (norm.empty()) {
+        norm = L"Win+Tab";
+    }
+    state.shortcutKeys = norm;
+
+    if (HWND presetCb = GetDlgItem(hwnd, kIdShortcutPresetCombo)) {
+        int selIdx = 0; // 0 = （カスタム設定）
+        for (size_t i = 0; i < std::size(kShortcutPresets); ++i) {
+            if (_wcsicmp(norm.c_str(), kShortcutPresets[i]) == 0) {
+                selIdx = static_cast<int>(i) + 1;
+                break;
+            }
         }
+        const bool prevSuppress = state.suppressChangeEvents;
+        state.suppressChangeEvents = true;
+        SendMessageW(presetCb, CB_SETCURSEL, static_cast<WPARAM>(selIdx), 0);
+        state.suppressChangeEvents = prevSuppress;
+    }
+
+    if (HWND keycaps = GetDlgItem(hwnd, kIdShortcutKeycaps)) {
+        InvalidateRect(keycaps, nullptr, FALSE);
+    }
+    if (HWND editBtn = GetDlgItem(hwnd, kIdShortcutEditBtn)) {
+        InvalidateRect(editBtn, nullptr, FALSE);
     }
 }
 
@@ -1567,7 +1593,7 @@ void FinishRightPaneTransition(HWND hwnd, QuickActionState& state) {
     SendMessageW(hwnd, WM_SETREDRAW, FALSE, 0);
     SetActiveTabControlsVisible(hwnd, state, true);
     if (state.activeTab == kTabShortcut) {
-        ClearShortcutComboSelection(hwnd);
+        UpdateShortcutUi(hwnd, state);
     } else if (state.activeTab == kTabEyedropper) {
         UpdatePaletteUi(hwnd, state);
     }
@@ -1633,6 +1659,8 @@ bool CaptureRightPaneSnapshot(HWND hwnd, QuickActionState& state) {
                     (ctrlId == kIdClockPreviewText) ||
                     (ctrlId == kIdAccentSwatch) ||
                     (ctrlId == kIdSnippetPreview) ||
+                    (ctrlId == kIdShortcutKeycaps) ||
+                    (ctrlId == kIdShortcutEditBtn) ||
                     (ctrlId == kIdAboutIconBox) ||
                     (ctrlId >= kIdPaletteSwatchBase && ctrlId < kIdPaletteSwatchBase + kColorPaletteSlots);
 
@@ -1658,10 +1686,6 @@ bool CaptureRightPaneSnapshot(HWND hwnd, QuickActionState& state) {
                     const bool tempVisible = ((origStyle & WS_VISIBLE) == 0);
                     if (tempVisible) {
                         SetWindowLongPtrW(ctrl, GWL_STYLE, origStyle | WS_VISIBLE);
-                    }
-                    if (ctrlId == kIdShortcutCombo) {
-                        // 撮影直前に選択範囲を確実に 0 文字へ戻し、アニメーション開始時から青反転させない
-                        ClearShortcutComboSelection(hwnd);
                     }
 
                     const int saved = SaveDC(snapDc);
@@ -1736,7 +1760,7 @@ void SwitchActiveTab(HWND hwnd, QuickActionState& state, int newTab, bool animat
         if (state.activeTab == kTabSnippet) {
             RefreshSlotRowsUi(hwnd, state, false);
         } else if (state.activeTab == kTabShortcut) {
-            ClearShortcutComboSelection(hwnd);
+            UpdateShortcutUi(hwnd, state);
         } else if (state.activeTab == kTabEyedropper) {
             UpdatePaletteUi(hwnd, state);
         }
@@ -1759,7 +1783,7 @@ void SwitchActiveTab(HWND hwnd, QuickActionState& state, int newTab, bool animat
     NavSidebarSetSelection(GetDlgItem(hwnd, kIdNavList), state, state.activeTab, false);
     SetActiveTabControlsVisible(hwnd, state, true);
     if (state.activeTab == kTabShortcut) {
-        ClearShortcutComboSelection(hwnd);
+        UpdateShortcutUi(hwnd, state);
     } else if (state.activeTab == kTabEyedropper) {
         UpdatePaletteUi(hwnd, state);
     }
@@ -2026,8 +2050,11 @@ void PopulateFromConfig(HWND hwnd, QuickActionState& state, const UClockConfig& 
     state.activePreviewSlotIndex = 0;
 
     // タブ 4: ショートカット
-    SetWindowTextW(GetDlgItem(hwnd, kIdShortcutCombo), cfg.shortcutKeys.empty() ? L"Win+Tab" : cfg.shortcutKeys.c_str());
-    ClearShortcutComboSelection(hwnd);
+    state.shortcutKeys = ShortcutExecutor::Normalize(cfg.shortcutKeys);
+    if (state.shortcutKeys.empty()) {
+        state.shortcutKeys = L"Win+Tab";
+    }
+    UpdateShortcutUi(hwnd, state);
     SendMessageW(GetDlgItem(hwnd, kIdMenuShowShortcutCheck), BM_SETCHECK, cfg.menuShowShortcut ? BST_CHECKED : BST_UNCHECKED, 0);
 
     // タブ 5: カフェイン
@@ -2111,8 +2138,8 @@ void ResetActiveTabToDefaults(HWND hwnd, QuickActionState& state) {
         state.activePreviewSlotIndex = 0;
         break;
     case kTabShortcut:
-        SetWindowTextW(GetDlgItem(hwnd, kIdShortcutCombo), defCfg.shortcutKeys.empty() ? L"Win+Tab" : defCfg.shortcutKeys.c_str());
-        ClearShortcutComboSelection(hwnd);
+        state.shortcutKeys = defCfg.shortcutKeys.empty() ? L"Win+Tab" : defCfg.shortcutKeys;
+        UpdateShortcutUi(hwnd, state);
         SendMessageW(GetDlgItem(hwnd, kIdMenuShowShortcutCheck), BM_SETCHECK, defCfg.menuShowShortcut ? BST_CHECKED : BST_UNCHECKED, 0);
         break;
     case kTabCaffeine:
@@ -2221,11 +2248,11 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
         return false;
     }
 
-    const std::wstring shortcutText = Trim(GetControlText(hwnd, kIdShortcutCombo));
-    if (shortcutText.empty() || !ShortcutExecutor::IsValid(shortcutText)) {
+    const std::wstring shortcutText = ShortcutExecutor::Normalize(state.shortcutKeys);
+    if (shortcutText.empty()) {
         MessageBoxW(
             hwnd,
-            L"ショートカットキーの指定が正しくありません。\n例: Win+Tab, Win+Shift+S, Ctrl+Alt+T",
+            L"ショートカットキーが設定されていません。\n編集ボタンから登録したいキーを押して設定してください。",
             L"UClock 設定エラー",
             MB_OK | MB_ICONWARNING);
         SwitchActiveTab(hwnd, state, kTabShortcut);
@@ -2372,6 +2399,10 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         titleLf.lfHeight = -MulDiv(15, static_cast<int>(state.dpi), 72);
         titleLf.lfWeight = FW_SEMIBOLD;
         state.aboutTitleFont = CreateFontIndirectW(&titleLf);
+        LOGFONTW keycapLf = ncm.lfMessageFont;
+        keycapLf.lfHeight = -MulDiv(20, static_cast<int>(state.dpi), 144);
+        keycapLf.lfWeight = FW_SEMIBOLD;
+        state.shortcutKeycapFont = CreateFontIndirectW(&keycapLf);
         state.ownsUiFonts = true;
     } else {
         state.uiFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
@@ -2838,41 +2869,45 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
 
         AddToTab(kTabShortcut, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"ショートカットキー設定",
-            BS_GROUPBOX, 0, gx, y, gw, S(126), 0, state.uiFont));
+            BS_GROUPBOX, 0, gx, y, gw, S(172), 0, state.uiFont));
 
-        int iy = y + S(28);
-        AddToTab(kTabShortcut, CreateChild(hwnd, state.hInstance, L"STATIC", L"ショートカット:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
-        HWND scCb = AddToTab(kTabShortcut, CreateChild(
-            hwnd, state.hInstance, L"COMBOBOX", L"",
-            CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP, 0,
-            fieldX, iy, S(204), S(160), kIdShortcutCombo, state.uiFont));
-        for (const auto* sc : kShortcutPresets) {
-            SendMessageW(scCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(sc));
-        }
-        if (scCb) {
-            COMBOBOXINFO cbi{};
-            cbi.cbSize = sizeof(cbi);
-            if (GetComboBoxInfo(scCb, &cbi) && cbi.hwndItem && cbi.hwndItem != scCb) {
-                const LONG_PTR editStyle = GetWindowLongPtrW(cbi.hwndItem, GWL_STYLE);
-                if ((editStyle & ES_NOHIDESEL) != 0) {
-                    SetWindowLongPtrW(cbi.hwndItem, GWL_STYLE, editStyle & ~static_cast<LONG_PTR>(ES_NOHIDESEL));
-                }
-            }
-        }
-
-        iy += S(28);
+        int iy = y + S(26);
+        AddToTab(kTabShortcut, CreateChild(hwnd, state.hInstance, L"STATIC", L"ショートカット:", SS_LEFT, 0, ix, iy + S(6), labelW, S(20), 0, state.uiFont));
+        const int editBtnSize = S(30);
+        const int keycapsW = (gw - S(28) - labelW - S(8)) - editBtnSize - S(8);
         AddToTab(kTabShortcut, CreateChild(
-            hwnd, state.hInstance, L"STATIC", L"例: Win+Tab / Win+Shift+S / Ctrl+Shift+Esc（自由入力可）",
-            SS_LEFT, 0, fieldX, iy, gw - S(28) - labelW - S(8), S(18), 0, state.helpFont));
+            hwnd, state.hInstance, L"STATIC", L"",
+            SS_OWNERDRAW | SS_NOTIFY, 0,
+            fieldX, iy, keycapsW, S(30), kIdShortcutKeycaps, state.uiFont));
+        AddToTab(kTabShortcut, CreateChild(
+            hwnd, state.hInstance, L"BUTTON", L"編集",
+            BS_OWNERDRAW | WS_TABSTOP, 0,
+            fieldX + keycapsW + S(8), iy, editBtnSize, editBtnSize, kIdShortcutEditBtn, state.uiFont));
 
-        iy += S(30);
+        iy += S(34);
+        AddToTab(kTabShortcut, CreateChild(
+            hwnd, state.hInstance, L"STATIC", L"登録済みキーまたは編集ボタンをクリックすることで、任意のショートカットを登録できます。",
+            SS_LEFT, 0, fieldX, iy, gw - S(28) - labelW - S(8), S(30), 0, state.helpFont));
+
+        iy += S(36);
+        AddToTab(kTabShortcut, CreateChild(hwnd, state.hInstance, L"STATIC", L"プリセット:", SS_LEFT, 0, ix, iy + S(3), labelW, S(20), 0, state.uiFont));
+        HWND presetCb = AddToTab(kTabShortcut, CreateChild(
+            hwnd, state.hInstance, L"COMBOBOX", L"",
+            CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0,
+            fieldX, iy, S(204), S(180), kIdShortcutPresetCombo, state.uiFont));
+        SendMessageW(presetCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"（カスタム設定）"));
+        for (const auto* sc : kShortcutPresets) {
+            SendMessageW(presetCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(sc));
+        }
+
+        iy += S(34);
         AddToTab(kTabShortcut, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
             L"コンテキストメニューに追加",
             BS_AUTOCHECKBOX | WS_TABSTOP, 0,
             ix, iy, gw - S(28), S(22), kIdMenuShowShortcutCheck, state.uiFont));
 
-        y += S(140);
+        y += S(186);
         AddToTab(kTabShortcut, CreateChild(
             hwnd, state.hInstance, L"STATIC",
             L"※ ホイール操作時のチャージ量や連続発動防止の設定は「全般」タブで調整できます。",
@@ -3769,6 +3804,91 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return TRUE;
         }
 
+        if (dis->CtlID == kIdShortcutKeycaps) {
+            const int w = dis->rcItem.right - dis->rcItem.left;
+            const int h = dis->rcItem.bottom - dis->rcItem.top;
+            if (w > 0 && h > 0) {
+                HDC memDc = CreateCompatibleDC(dis->hDC);
+                HBITMAP memBmp = CreateCompatibleBitmap(dis->hDC, w, h);
+                if (memDc && memBmp) {
+                    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+                    RECT localRc{ 0, 0, w, h };
+                    FillRect(memDc, &localRc, state->tabPageBgBrush);
+
+                    const COLORREF accent = state->GetEffectivePreviewAccent(hwnd);
+                    const auto blend = [](COLORREF a, COLORREF b, double t) -> COLORREF {
+                        return RGB(
+                            static_cast<BYTE>(std::lround(GetRValue(a) * (1.0 - t) + GetRValue(b) * t)),
+                            static_cast<BYTE>(std::lround(GetGValue(a) * (1.0 - t) + GetGValue(b) * t)),
+                            static_cast<BYTE>(std::lround(GetBValue(a) * (1.0 - t) + GetBValue(b) * t)));
+                    };
+
+                    ShortcutKeycapStyle capStyle;
+                    capStyle.bgColor = blend(accent, RGB(255, 255, 255), 0.88);
+                    capStyle.borderColor = blend(accent, RGB(0, 0, 0), 0.08);
+                    capStyle.textColor = blend(accent, RGB(0, 0, 0), 0.28);
+                    capStyle.heightPx = state->Scale(28);
+                    capStyle.minWidthPx = state->Scale(30);
+                    capStyle.padXPx = state->Scale(10);
+                    capStyle.gapPx = state->Scale(6);
+                    capStyle.radiusPx = state->Scale(6);
+                    capStyle.borderWidthPx = 1.15f;
+                    capStyle.centerHorizontally = false;
+
+                    const std::vector<std::wstring> tokens = ShortcutExecutor::ParseDisplayTokens(state->shortcutKeys);
+                    DrawShortcutKeycaps(
+                        memDc,
+                        localRc,
+                        tokens,
+                        state->shortcutKeycapFont ? state->shortcutKeycapFont : state->uiFont,
+                        capStyle);
+
+                    BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, w, h, memDc, 0, 0, SRCCOPY);
+                    SelectObject(memDc, oldBmp);
+                }
+                if (memBmp) DeleteObject(memBmp);
+                if (memDc) DeleteDC(memDc);
+            }
+            return TRUE;
+        }
+
+        if (dis->CtlID == kIdShortcutEditBtn) {
+            const int w = dis->rcItem.right - dis->rcItem.left;
+            const int h = dis->rcItem.bottom - dis->rcItem.top;
+            if (w > 0 && h > 0) {
+                HDC memDc = CreateCompatibleDC(dis->hDC);
+                HBITMAP memBmp = CreateCompatibleBitmap(dis->hDC, w, h);
+                if (memDc && memBmp) {
+                    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+                    RECT localRc{ 0, 0, w, h };
+                    FillRect(memDc, &localRc, state->tabPageBgBrush);
+
+                    const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+                    if (pressed || state->shortcutEditHover) {
+                        DrawRoundedCard(
+                            memDc,
+                            localRc,
+                            pressed ? RGB(230, 233, 238) : RGB(238, 240, 244),
+                            RGB(216, 220, 226),
+                            state->Scale(5),
+                            true);
+                    }
+
+                    SetBkMode(memDc, TRANSPARENT);
+                    SetTextColor(memDc, RGB(64, 64, 64));
+                    HGDIOBJ oldF = SelectObject(memDc, state->fluentIconFont ? state->fluentIconFont : state->uiFont);
+                    DrawTextW(memDc, L"\uE70F", 1, &localRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    SelectObject(memDc, oldF);
+
+                    BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, w, h, memDc, 0, 0, SRCCOPY);
+                    SelectObject(memDc, oldBmp);
+                }
+                if (memBmp) DeleteObject(memBmp);
+                if (memDc) DeleteDC(memDc);
+            }
+            return TRUE;
+        }
+
         if (dis->CtlID == kIdAccentSwatch) {
             const COLORREF col = state->GetEffectivePreviewAccent(hwnd);
             HBRUSH br = CreateSolidBrush(col);
@@ -3849,12 +3969,23 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         break;
     }
 
-    case WM_SETCURSOR:
-        if (reinterpret_cast<HWND>(wParam) == GetDlgItem(hwnd, kIdAboutOpenGitHubBtn)) {
+    case WM_SETCURSOR: {
+        const HWND target = reinterpret_cast<HWND>(wParam);
+        const bool onEditBtn = (target == GetDlgItem(hwnd, kIdShortcutEditBtn));
+        if (state && state->shortcutEditHover != onEditBtn) {
+            state->shortcutEditHover = onEditBtn;
+            if (HWND editBtn = GetDlgItem(hwnd, kIdShortcutEditBtn)) {
+                InvalidateRect(editBtn, nullptr, FALSE);
+            }
+        }
+        if (target == GetDlgItem(hwnd, kIdAboutOpenGitHubBtn) ||
+            target == GetDlgItem(hwnd, kIdShortcutKeycaps) ||
+            onEditBtn) {
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
             return TRUE;
         }
         break;
+    }
 
     case WM_COMMAND: {
         if (!state) break;
@@ -3937,6 +4068,29 @@ LRESULT CALLBACK QuickActionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 SetWindowTextW(GetDlgItem(hwnd, kIdChargeThresholdEdit), std::to_wstring(measured).c_str());
                 state->suppressChangeEvents = false;
                 UpdateChargeNotchLabel(hwnd);
+            }
+            return 0;
+        }
+
+        // ショートカット: キートップまたは鉛筆ボタンクリック -> 専用入力ダイアログを開く
+        if ((id == kIdShortcutKeycaps && code == STN_CLICKED) ||
+            (id == kIdShortcutEditBtn && code == BN_CLICKED)) {
+            std::wstring captured;
+            const COLORREF previewAccent = state->GetEffectivePreviewAccent(hwnd);
+            if (ShowShortcutCaptureDialog(hwnd, state->hInstance, previewAccent, state->shortcutKeys, captured)) {
+                state->shortcutKeys = captured;
+                UpdateShortcutUi(hwnd, *state);
+            }
+            return 0;
+        }
+        // ショートカット: プリセット選択
+        if (id == kIdShortcutPresetCombo && code == CBN_SELCHANGE) {
+            if (!state->suppressChangeEvents) {
+                const LRESULT sel = SendMessageW(GetDlgItem(hwnd, kIdShortcutPresetCombo), CB_GETCURSEL, 0, 0);
+                if (sel >= 1 && sel <= static_cast<LRESULT>(std::size(kShortcutPresets))) {
+                    state->shortcutKeys = kShortcutPresets[sel - 1];
+                    UpdateShortcutUi(hwnd, *state);
+                }
             }
             return 0;
         }

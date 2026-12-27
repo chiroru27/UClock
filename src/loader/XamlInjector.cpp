@@ -42,6 +42,12 @@ std::wstring GetSystemWindowsUiXamlPath() {
     return std::wstring(sysDir, len) + L"\\Windows.UI.Xaml.dll";
 }
 
+std::wstring ExtractFileNameLower(const std::wstring& path) {
+    const size_t pos = path.find_last_of(L"\\/");
+    const std::wstring base = (pos == std::wstring::npos) ? path : path.substr(pos + 1);
+    return ToLower(base);
+}
+
 } // namespace
 
 DWORD XamlInjector::FindTaskbarExplorerPid() {
@@ -96,8 +102,51 @@ std::wstring XamlInjector::DetectXamlRuntimeDllPath(DWORD explorerPid) {
     return detectedPath;
 }
 
-HRESULT XamlInjector::InjectTap(
+bool XamlInjector::HasConflictingCoreDllLoaded(
     DWORD explorerPid,
+    const std::wstring& targetCoreDllPath) {
+    if (explorerPid == 0 || targetCoreDllPath.empty()) {
+        return false;
+    }
+
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, explorerPid);
+    if (!hProc) {
+        return false;
+    }
+
+    const std::wstring targetBase = ExtractFileNameLower(targetCoreDllPath);
+    bool conflictFound = false;
+    std::vector<HMODULE> modules(1024);
+    DWORD bytesNeeded = 0;
+
+    if (EnumProcessModulesEx(
+            hProc,
+            modules.data(),
+            static_cast<DWORD>(modules.size() * sizeof(HMODULE)),
+            &bytesNeeded,
+            LIST_MODULES_ALL)) {
+        const size_t count = std::min<size_t>(modules.size(), bytesNeeded / sizeof(HMODULE));
+        for (size_t i = 0; i < count; ++i) {
+            wchar_t modPath[MAX_PATH]{};
+            if (GetModuleFileNameExW(hProc, modules[i], modPath, MAX_PATH) > 0) {
+                const std::wstring base = ExtractFileNameLower(modPath);
+                if (base.starts_with(L"uclockcore") && base.ends_with(L".dll") && base != targetBase) {
+                    Logger::Info(
+                        L"explorer.exe (PID=" + std::to_wstring(explorerPid) +
+                        L") に別バージョンのコア DLL 残存を検出しました: " + std::wstring(modPath));
+                    conflictFound = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    CloseHandle(hProc);
+    return conflictFound;
+}
+
+HRESULT XamlInjector::InjectTap(
+    DWORD& explorerPid,
     const std::wstring& tapDllFullPath,
     int maxRetries) {
     if (explorerPid == 0) {

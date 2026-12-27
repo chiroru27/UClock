@@ -9,7 +9,7 @@
 
 namespace uclock::loader {
 
-constexpr wchar_t kAppVersion[] = L"1.4.0";
+constexpr wchar_t kAppVersion[] = L"1.4.1";
 constexpr wchar_t kRepoUrl[] = L"https://github.com/chiroru27/UClock";
 constexpr wchar_t kReleasesUrl[] = L"https://github.com/chiroru27/UClock/releases";
 
@@ -51,6 +51,15 @@ private:
     std::mutex mutex_;
     void* activeRequest_ = nullptr;
 };
+
+// GitHub の公式リリースページ URL（HTTPS + github.com + 本リポジトリ配下）かを検証する
+bool IsAllowedGitHubReleaseUrl(const std::wstring& url);
+
+// ダウンロード先 URL が HTTPS + GitHub 公式ドメイン（github.com または *.githubusercontent.com）かを検証する
+bool IsAllowedGitHubDownloadUrl(const std::wstring& url);
+
+// セマンティックバージョン文字列（"v1.4.0" / "1.3.2" 等）を比較し、latest > current なら true を返す
+bool IsNewerVersion(const std::wstring& latest, const std::wstring& current);
 
 // GitHub Releases API から最新リリース情報を同期取得し、現在バージョンと比較する
 UpdateCheckResult CheckLatestReleaseSync(

@@ -14,7 +14,13 @@
 
 #include <windows.h>
 #include <objbase.h>
+#include <oleauto.h>
+#include <commctrl.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <exdisp.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -197,6 +203,223 @@ int SendShutdownAndRestartExplorerSignal() {
         CloseHandle(hRestart);
     }
     return 0;
+}
+
+// エクスプローラー再起動後に復元するためのフォルダ情報（PIDL は CoTaskMemFree で自動解放）
+struct SavedExplorerFolder {
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    int showCmd = SW_SHOWNORMAL;
+
+    SavedExplorerFolder() = default;
+    SavedExplorerFolder(const SavedExplorerFolder&) = delete;
+    SavedExplorerFolder& operator=(const SavedExplorerFolder&) = delete;
+    SavedExplorerFolder(SavedExplorerFolder&& other) noexcept
+        : pidl(other.pidl), showCmd(other.showCmd) {
+        other.pidl = nullptr;
+    }
+    SavedExplorerFolder& operator=(SavedExplorerFolder&& other) noexcept {
+        if (this != &other) {
+            if (pidl) CoTaskMemFree(pidl);
+            pidl = other.pidl;
+            showCmd = other.showCmd;
+            other.pidl = nullptr;
+        }
+        return *this;
+    }
+    ~SavedExplorerFolder() {
+        if (pidl) {
+            CoTaskMemFree(pidl);
+            pidl = nullptr;
+        }
+    }
+};
+
+// 現在開いているエクスプローラーのフォルダウィンドウ一覧を STA スレッドで安全に取得する
+std::vector<SavedExplorerFolder> CaptureOpenExplorerFolders() {
+    std::vector<SavedExplorerFolder> folders;
+    std::thread staThread([&folders]() {
+        const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        if (FAILED(coHr)) {
+            return;
+        }
+
+        Microsoft::WRL::ComPtr<IShellWindows> shellWindows;
+        if (SUCCEEDED(CoCreateInstance(
+                CLSID_ShellWindows,
+                nullptr,
+                CLSCTX_LOCAL_SERVER,
+                IID_PPV_ARGS(&shellWindows))) &&
+            shellWindows) {
+            long count = 0;
+            if (SUCCEEDED(shellWindows->get_Count(&count)) && count > 0) {
+                for (long i = 0; i < count; ++i) {
+                    VARIANT vIndex{};
+                    vIndex.vt = VT_I4;
+                    vIndex.lVal = i;
+                    Microsoft::WRL::ComPtr<IDispatch> disp;
+                    if (FAILED(shellWindows->Item(vIndex, &disp)) || !disp) {
+                        continue;
+                    }
+                    Microsoft::WRL::ComPtr<IWebBrowserApp> webApp;
+                    if (FAILED(disp.As(&webApp)) || !webApp) {
+                        continue;
+                    }
+                    Microsoft::WRL::ComPtr<IServiceProvider> sp;
+                    if (FAILED(webApp.As(&sp)) || !sp) {
+                        continue;
+                    }
+                    Microsoft::WRL::ComPtr<IShellBrowser> browser;
+                    if (FAILED(sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser))) || !browser) {
+                        continue;
+                    }
+                    Microsoft::WRL::ComPtr<IShellView> view;
+                    if (FAILED(browser->QueryActiveShellView(&view)) || !view) {
+                        continue;
+                    }
+                    Microsoft::WRL::ComPtr<IFolderView> folderView;
+                    if (FAILED(view.As(&folderView)) || !folderView) {
+                        continue;
+                    }
+                    Microsoft::WRL::ComPtr<IPersistFolder2> persistFolder;
+                    if (FAILED(folderView->GetFolder(IID_PPV_ARGS(&persistFolder))) || !persistFolder) {
+                        continue;
+                    }
+                    PIDLIST_ABSOLUTE pidl = nullptr;
+                    if (FAILED(persistFolder->GetCurFolder(&pidl)) || !pidl) {
+                        continue;
+                    }
+
+                    SavedExplorerFolder entry;
+                    entry.pidl = pidl;
+                    SHANDLE_PTR rawHwnd = 0;
+                    if (SUCCEEDED(webApp->get_HWND(&rawHwnd)) && rawHwnd != 0) {
+                        WINDOWPLACEMENT wp{};
+                        wp.length = sizeof(wp);
+                        if (GetWindowPlacement(reinterpret_cast<HWND>(rawHwnd), &wp)) {
+                            entry.showCmd = (wp.showCmd == SW_SHOWMAXIMIZED)
+                                ? SW_SHOWMAXIMIZED
+                                : SW_SHOWNORMAL;
+                        }
+                    }
+                    folders.push_back(std::move(entry));
+                }
+            }
+        }
+
+        CoUninitialize();
+    });
+    if (staThread.joinable()) {
+        staThread.join();
+    }
+    return folders;
+}
+
+// 控えておいたフォルダウィンドウ一覧をエクスプローラー再起動後に開き直す
+void RestoreOpenExplorerFolders(const std::vector<SavedExplorerFolder>& folders) {
+    if (folders.empty()) {
+        return;
+    }
+    std::thread staThread([&folders]() {
+        const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        if (FAILED(coHr)) {
+            return;
+        }
+        for (const auto& entry : folders) {
+            if (!entry.pidl) continue;
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_IDLIST;
+            sei.lpVerb = L"open";
+            sei.lpIDList = entry.pidl;
+            sei.nShow = entry.showCmd;
+            ShellExecuteExW(&sei);
+            Sleep(120);
+        }
+        CoUninitialize();
+    });
+    if (staThread.joinable()) {
+        staThread.join();
+    }
+}
+
+// エクスプローラー再起動確認ダイアログの共通実装（フォルダ再表示チェック付き）
+bool PromptRestartExplorerDialog(
+    const wchar_t* windowTitle,
+    const wchar_t* mainInstruction,
+    const wchar_t* content,
+    const wchar_t* confirmButtonText,
+    size_t openFolderCount,
+    bool& outRestoreFolders) {
+    outRestoreFolders = (openFolderCount > 0);
+
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_STANDARD_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    const std::wstring verifyText = (openFolderCount > 0)
+        ? (L"開いていたフォルダを再表示する（" + std::to_wstring(openFolderCount) + L" 件）")
+        : L"";
+
+    TASKDIALOG_BUTTON buttons[2] = {
+        { IDYES, confirmButtonText },
+        { IDCANCEL, L"キャンセル" },
+    };
+
+    TASKDIALOGCONFIG cfg{};
+    cfg.cbSize = sizeof(cfg);
+    cfg.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    if (openFolderCount > 0) {
+        cfg.dwFlags |= TDF_VERIFICATION_FLAG_CHECKED;
+        cfg.pszVerificationText = verifyText.c_str();
+    }
+    cfg.pszWindowTitle = windowTitle;
+    cfg.pszMainIcon = TD_INFORMATION_ICON;
+    cfg.pszMainInstruction = mainInstruction;
+    cfg.pszContent = content;
+    cfg.cButtons = 2;
+    cfg.pButtons = buttons;
+    cfg.nDefaultButton = IDYES;
+
+    int clickedBtn = IDCANCEL;
+    BOOL verified = (openFolderCount > 0) ? TRUE : FALSE;
+    const HRESULT hr = TaskDialogIndirect(&cfg, &clickedBtn, nullptr, &verified);
+    if (SUCCEEDED(hr)) {
+        outRestoreFolders = (openFolderCount > 0) && (verified != FALSE);
+        return clickedBtn == IDYES;
+    }
+
+    // 万が一 TaskDialogIndirect が使えない場合のフォールバック
+    const std::wstring fallbackMsg = std::wstring(mainInstruction) + L"\n" + content;
+    const int res = MessageBoxW(
+        nullptr,
+        fallbackMsg.c_str(),
+        windowTitle,
+        MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST);
+    outRestoreFolders = (openFolderCount > 0);
+    return res == IDYES;
+}
+
+// 更新版 DLL 適用前のエクスプローラー再起動確認ダイアログ
+bool PromptRestartExplorerForUpdate(size_t openFolderCount, bool& outRestoreFolders) {
+    return PromptRestartExplorerDialog(
+        L"モジュールのアップデートが見つかりました。",
+        L"UClockのアップデートを適用しますか？",
+        L"更新の適用にはエクスプローラの再起動が必要です。",
+        L"再起動して適用",
+        openFolderCount,
+        outRestoreFolders);
+}
+
+// Shift + 終了時のエクスプローラー再起動確認ダイアログ
+bool PromptRestartExplorerForShutdown(size_t openFolderCount, bool& outRestoreFolders) {
+    return PromptRestartExplorerDialog(
+        L"UClock の終了",
+        L"UClockを終了してエクスプローラを再起動しますか？",
+        L"モジュールを完全に解除するため、エクスプローラを再起動します。",
+        L"終了して再起動",
+        openFolderCount,
+        outRestoreFolders);
 }
 
 // explorer.exe を安全に終了して再起動する（DLL ロック完全解除用）
@@ -651,8 +874,49 @@ int WINAPI wWinMain(
             }
             shadowCoreDllPath = PrepareShadowCoreDll(coreDllPath);
         }
+        // 更新版 UClockCore.dll を上書き起動した場合、旧ハッシュの DLL が explorer.exe 内に残っていると
+        // XAML Diagnostics 側でクラッシュするため、事前検知して確認のうえ安全に再起動してから接続する
+        std::vector<SavedExplorerFolder> foldersToRestore;
+        if (uclock::loader::XamlInjector::HasConflictingCoreDllLoaded(explorerPid, shadowCoreDllPath)) {
+            std::vector<SavedExplorerFolder> openFolders = CaptureOpenExplorerFolders();
+            bool shouldRestore = false;
+            if (!PromptRestartExplorerForUpdate(openFolders.size(), shouldRestore)) {
+                uclock::Logger::Info(L"ユーザーがエクスプローラー再起動をキャンセルしたため起動を中止します。");
+                running = false;
+                break;
+            }
+            if (shouldRestore) {
+                foldersToRestore = std::move(openFolders);
+            }
+            const DWORD oldPid = explorerPid;
+            RestartExplorerProcess(oldPid);
+
+            // 新しい explorer.exe（タスクバー）の復帰を待機
+            explorerPid = 0;
+            for (int waitIdx = 0; waitIdx < 30; ++waitIdx) {
+                const DWORD newPid = uclock::loader::XamlInjector::FindTaskbarExplorerPid();
+                if (newPid != 0 && newPid != oldPid) {
+                    explorerPid = newPid;
+                    break;
+                }
+                if (WaitForSingleObject(hShutdownEvent, 500) == WAIT_OBJECT_0) {
+                    running = false;
+                    break;
+                }
+            }
+            if (!running || explorerPid == 0) {
+                break;
+            }
+            // タスクバーの XAML 初期化が落ち着くまで少し待ってからクリーン注入する
+            Sleep(800);
+        }
+
         const HRESULT hr = uclock::loader::XamlInjector::InjectTap(explorerPid, shadowCoreDllPath);
         if (FAILED(hr)) {
+            if (!foldersToRestore.empty()) {
+                RestoreOpenExplorerFolders(foldersToRestore);
+                foldersToRestore.clear();
+            }
             wchar_t hrBuf[32]{};
             swprintf_s(hrBuf, L"0x%08X", static_cast<unsigned int>(hr));
             uclock::Logger::Error(std::wstring(L"UClockCore.dll の注入に失敗しました: hr=") + hrBuf);
@@ -669,6 +933,13 @@ int WINAPI wWinMain(
                 break;
             }
             continue;
+        }
+        if (!foldersToRestore.empty()) {
+            uclock::Logger::Info(
+                L"再起動前に開いていたフォルダウィンドウを再表示します (" +
+                std::to_wstring(foldersToRestore.size()) + L" 件)。");
+            RestoreOpenExplorerFolders(foldersToRestore);
+            foldersToRestore.clear();
         }
         auto syncPinnedWindowsToCore = [sharedStateView, hSharedStateMap, hWindowPinResultEvent](int32_t resultMode) {
             const auto entries = uclock::loader::WindowPinTool::GetTrackedPinnedWindows();
@@ -762,7 +1033,16 @@ int WINAPI wWinMain(
                 running = false;
             } else if (waitResult == WAIT_OBJECT_0 + 1) {
                 // 終了＋エクスプローラー再起動イベントを受信（Shift 押下中の終了）
+                ResetEvent(hShutdownRestartEvent);
                 uclock::Logger::Info(L"終了＋エクスプローラー再起動シグナルを受信しました。");
+
+                std::vector<SavedExplorerFolder> openFolders = CaptureOpenExplorerFolders();
+                bool shouldRestore = false;
+                if (!PromptRestartExplorerForShutdown(openFolders.size(), shouldRestore)) {
+                    uclock::Logger::Info(L"ユーザーが終了＋エクスプローラー再起動をキャンセルしました。稼働を継続します。");
+                    continue;
+                }
+
                 SetThreadExecutionState(ES_CONTINUOUS);
                 uclock::loader::ElementSearchTool::CancelIfActive();
                 uclock::loader::EyedropperTool::CancelIfActive();
@@ -776,7 +1056,24 @@ int WINAPI wWinMain(
                     CloseHandle(hExplorer);
                     hExplorer = nullptr;
                 }
-                RestartExplorerProcess(explorerPid);
+                const DWORD oldPid = explorerPid;
+                RestartExplorerProcess(oldPid);
+
+                if (shouldRestore && !openFolders.empty()) {
+                    // 新しい explorer.exe のタスクバー復帰を待機してからフォルダウィンドウを復元
+                    for (int waitIdx = 0; waitIdx < 30; ++waitIdx) {
+                        const DWORD newPid = uclock::loader::XamlInjector::FindTaskbarExplorerPid();
+                        if (newPid != 0 && newPid != oldPid) {
+                            break;
+                        }
+                        Sleep(500);
+                    }
+                    Sleep(800);
+                    uclock::Logger::Info(
+                        L"再起動前に開いていたフォルダウィンドウを再表示します (" +
+                        std::to_wstring(openFolders.size()) + L" 件)。");
+                    RestoreOpenExplorerFolders(openFolders);
+                }
                 running = false;
             } else if (waitResult == WAIT_OBJECT_0 + 2) {
                 // 時計書式の設定 GUI 表示要求を受信

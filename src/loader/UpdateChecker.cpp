@@ -76,31 +76,6 @@ bool StartsWithWideCaseInsensitive(const std::wstring& s, const wchar_t* prefix)
     return _wcsnicmp(s.c_str(), prefix, preLen) == 0;
 }
 
-// GitHub の公式リリースページ URL（HTTPS + github.com + 本リポジトリ配下）かを検証する
-bool IsAllowedGitHubReleaseUrl(const std::wstring& url) {
-    if (url.empty()) {
-        return false;
-    }
-    URL_COMPONENTS uc{};
-    uc.dwStructSize = sizeof(uc);
-    wchar_t hostBuf[256]{};
-    wchar_t pathBuf[2048]{};
-    uc.lpszHostName = hostBuf;
-    uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
-    uc.lpszUrlPath = pathBuf;
-    uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
-    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc) ||
-        uc.nScheme != INTERNET_SCHEME_HTTPS) {
-        return false;
-    }
-    if (_wcsicmp(hostBuf, L"github.com") != 0) {
-        return false;
-    }
-    const std::wstring path(pathBuf);
-    return StartsWithWideCaseInsensitive(path, L"/chiroru27/UClock/") ||
-           _wcsicmp(path.c_str(), L"/chiroru27/UClock") == 0;
-}
-
 // ダウンロード先ホストが GitHub 公式ドメイン（github.com または *.githubusercontent.com）かを検証する
 bool IsAllowedGitHubDownloadHost(const std::wstring& host) {
     if (host.empty()) {
@@ -112,25 +87,6 @@ bool IsAllowedGitHubDownloadHost(const std::wstring& host) {
     constexpr wchar_t kSuffix[] = L".githubusercontent.com";
     return host.size() > (std::size(kSuffix) - 1) &&
            EndsWithWideCaseInsensitive(host, kSuffix);
-}
-
-bool IsAllowedGitHubDownloadUrl(const std::wstring& url) {
-    if (url.empty()) {
-        return false;
-    }
-    URL_COMPONENTS uc{};
-    uc.dwStructSize = sizeof(uc);
-    wchar_t hostBuf[256]{};
-    wchar_t pathBuf[2048]{};
-    uc.lpszHostName = hostBuf;
-    uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
-    uc.lpszUrlPath = pathBuf;
-    uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
-    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc) ||
-        uc.nScheme != INTERNET_SCHEME_HTTPS) {
-        return false;
-    }
-    return IsAllowedGitHubDownloadHost(hostBuf);
 }
 
 std::wstring Utf8ToWide(const std::string& utf8) {
@@ -248,17 +204,6 @@ std::array<int, 3> ParseSemVer(const std::wstring& text) {
     return ver;
 }
 
-bool IsNewerVersion(const std::wstring& latest, const std::wstring& current) {
-    const auto l = ParseSemVer(latest);
-    const auto c = ParseSemVer(current);
-    for (size_t i = 0; i < 3; ++i) {
-        if (l[i] != c[i]) {
-            return l[i] > c[i];
-        }
-    }
-    return false;
-}
-
 bool EndsWithCaseInsensitive(const std::string& s, const char* suffix) {
     const size_t sufLen = std::strlen(suffix);
     if (s.size() < sufLen) return false;
@@ -288,6 +233,60 @@ HINTERNET OpenWinHttpSession() {
 }
 
 } // namespace
+
+bool IsAllowedGitHubReleaseUrl(const std::wstring& url) {
+    if (url.empty()) {
+        return false;
+    }
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t hostBuf[256]{};
+    wchar_t pathBuf[2048]{};
+    uc.lpszHostName = hostBuf;
+    uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
+    uc.lpszUrlPath = pathBuf;
+    uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
+    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc) ||
+        uc.nScheme != INTERNET_SCHEME_HTTPS) {
+        return false;
+    }
+    if (_wcsicmp(hostBuf, L"github.com") != 0) {
+        return false;
+    }
+    const std::wstring path(pathBuf);
+    return StartsWithWideCaseInsensitive(path, L"/chiroru27/UClock/") ||
+           _wcsicmp(path.c_str(), L"/chiroru27/UClock") == 0;
+}
+
+bool IsAllowedGitHubDownloadUrl(const std::wstring& url) {
+    if (url.empty()) {
+        return false;
+    }
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t hostBuf[256]{};
+    wchar_t pathBuf[2048]{};
+    uc.lpszHostName = hostBuf;
+    uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
+    uc.lpszUrlPath = pathBuf;
+    uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
+    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc) ||
+        uc.nScheme != INTERNET_SCHEME_HTTPS) {
+        return false;
+    }
+    return IsAllowedGitHubDownloadHost(hostBuf);
+}
+
+bool IsNewerVersion(const std::wstring& latest, const std::wstring& current) {
+    const auto l = ParseSemVer(latest);
+    const auto c = ParseSemVer(current);
+    for (size_t i = 0; i < 3; ++i) {
+        if (l[i] != c[i]) {
+            return l[i] > c[i];
+        }
+    }
+    return false;
+}
 
 void UpdateCancelContext::Reset() {
     std::lock_guard<std::mutex> lock(mutex_);

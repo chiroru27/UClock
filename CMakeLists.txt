@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(UClock VERSION 1.4.0 LANGUAGES C CXX)
+project(UClock VERSION 1.4.1 LANGUAGES C CXX)
 
 # Windows / MSVC 環境向け設定
 if(NOT WIN32)
@@ -112,6 +112,8 @@ add_executable(UClock WIN32
     src/loader/QuickActionWindow.cpp
     src/loader/ChargeCalibratorDialog.h
     src/loader/ChargeCalibratorDialog.cpp
+    src/loader/ShortcutCaptureDialog.h
+    src/loader/ShortcutCaptureDialog.cpp
     src/loader/HintTooltipWindow.h
     src/loader/HintTooltipWindow.cpp
     src/loader/ShortcutExecutor.h
@@ -137,6 +139,7 @@ target_link_libraries(UClock PRIVATE
     uclock_common
     windowsapp
     ole32
+    oleaut32
     user32
     gdi32
     gdiplus
@@ -154,3 +157,25 @@ target_link_libraries(UClock PRIVATE
     winhttp
     version
 )
+
+# ------------------------------------------------------------------------------
+# 自動動作チェック（外部依存ゼロ・UClock.exe / UClockCore.dll 本体には影響なし）
+# ------------------------------------------------------------------------------
+enable_testing()
+add_executable(UClockTests
+    tests/unit_tests.cpp
+    src/loader/ShortcutExecutor.cpp
+    src/loader/UpdateChecker.cpp
+)
+
+target_link_libraries(UClockTests PRIVATE
+    uclock_common
+    user32
+    comdlg32
+    shell32
+    ole32
+    uuid
+    winhttp
+)
+
+add_test(NAME UClockUnitTests COMMAND UClockTests)
