@@ -201,6 +201,7 @@ constexpr int kIdClockMarginRightEdit = 2912;
 constexpr int kIdClockMarginBottomEdit = 2913;
 constexpr int kIdClockRelaxClipCheck = 2914;
 constexpr int kIdClockStartupCheck = 2915;
+constexpr int kIdClockReserveBadgeSpaceCheck = 2916;
 
 // タブ 7: ピン留め
 constexpr int kIdMenuShowWindowPinCheck = 3560;
@@ -1992,6 +1993,11 @@ void PopulateClockTabFromConfig(HWND hwnd, QuickActionState& state, const UClock
         BM_SETCHECK,
         cfg.relaxParentClip ? BST_CHECKED : BST_UNCHECKED,
         0);
+    SendMessageW(
+        GetDlgItem(hwnd, kIdClockReserveBadgeSpaceCheck),
+        BM_SETCHECK,
+        cfg.reserveBadgeSpace ? BST_CHECKED : BST_UNCHECKED,
+        0);
 
     if (HWND presetCombo = GetDlgItem(hwnd, kIdClockPresetCombo)) {
         SendMessageW(presetCombo, CB_SETCURSEL, 0, 0);
@@ -2279,6 +2285,7 @@ bool SaveAndApply(HWND hwnd, QuickActionState& state) {
     cfg.marginRight = mRight;
     cfg.marginBottom = mBottom;
     cfg.relaxParentClip = (SendMessageW(GetDlgItem(hwnd, kIdClockRelaxClipCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
+    cfg.reserveBadgeSpace = (SendMessageW(GetDlgItem(hwnd, kIdClockReserveBadgeSpaceCheck), BM_GETCHECK, 0, 0) == BST_CHECKED);
 
     // タブ 1: 全般
     const LRESULT upSel = SendMessageW(GetDlgItem(hwnd, kIdWheelUpCombo), CB_GETCURSEL, 0, 0);
@@ -2470,21 +2477,21 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         // 1. リアルタイムプレビュー枠
         AddToTab(kTabClockFormat, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"表示プレビュー",
-            BS_GROUPBOX, 0, gx, y, gw, S(74), 0, state.uiFont));
+            BS_GROUPBOX, 0, gx, y, gw, S(64), 0, state.uiFont));
         AddToTab(kTabClockFormat, CreateChild(
             hwnd, state.hInstance, L"STATIC", L"",
             SS_OWNERDRAW, WS_EX_STATICEDGE,
-            gx + S(14), y + S(21), gw - S(28), S(42), kIdClockPreviewText, state.uiFont));
+            gx + S(14), y + S(20), gw - S(28), S(35), kIdClockPreviewText, state.uiFont));
 
-        y += S(82);
+        y += S(72);
 
         // 2. 表示書式設定グループ
         const int fmtGroupY = y;
         AddToTab(kTabClockFormat, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"表示書式設定",
-            BS_GROUPBOX, 0, gx, fmtGroupY, gw, S(158), 0, state.uiFont));
+            BS_GROUPBOX, 0, gx, fmtGroupY, gw, S(148), 0, state.uiFont));
 
-        int innerY = fmtGroupY + S(23);
+        int innerY = fmtGroupY + S(21);
         AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"プリセット:", SS_LEFT, 0, labelX, innerY + S(3), labelW, S(20), 0, state.uiFont));
         HWND presetCombo = AddToTab(kTabClockFormat, CreateChild(
             hwnd, state.hInstance, L"COMBOBOX", L"",
@@ -2494,20 +2501,20 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
             SendMessageW(presetCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(preset.label));
         }
 
-        innerY += S(29);
+        innerY += S(28);
         AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"書式パターン:", SS_LEFT, 0, labelX, innerY + S(3), labelW, S(20), 0, state.uiFont));
         AddToTab(kTabClockFormat, CreateChild(
             hwnd, state.hInstance, L"EDIT", L"",
             ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE,
             fieldX, innerY, fieldW, S(23), kIdClockPatternEdit, state.uiFont));
 
-        innerY += S(27);
+        innerY += S(26);
         AddToTab(kTabClockFormat, CreateChild(
             hwnd, state.hInstance, L"STATIC",
             L"トークン: yyyy/yy=年  mm/m=月  dd/d=日  ddd/dddd=曜日  HH/h=時  nn=分  ss=秒  tt=午前/午後  \\n=改行",
-            SS_LEFT, 0, labelX, innerY, gw - S(28), S(32), 0, state.helpFont));
+            SS_LEFT, 0, labelX, innerY, gw - S(28), S(28), 0, state.helpFont));
 
-        innerY += S(37);
+        innerY += S(33);
         AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"曜日・月の言語:", SS_LEFT, 0, labelX, innerY + S(3), labelW, S(20), 0, state.uiFont));
         HWND localeCombo = AddToTab(kTabClockFormat, CreateChild(
             hwnd, state.hInstance, L"COMBOBOX", L"",
@@ -2522,15 +2529,15 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
             ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP, WS_EX_CLIENTEDGE,
             fieldX + S(240), innerY, fieldW - S(240), S(23), kIdClockIntervalEdit, state.uiFont));
 
-        y += S(166);
+        y += S(156);
 
         // 3. 見た目・スタイル設定グループ
         const int styleGroupY = y;
         AddToTab(kTabClockFormat, CreateChild(
             hwnd, state.hInstance, L"BUTTON", L"見た目・スタイル設定",
-            BS_GROUPBOX, 0, gx, styleGroupY, gw, S(182), 0, state.uiFont));
+            BS_GROUPBOX, 0, gx, styleGroupY, gw, S(202), 0, state.uiFont));
 
-        innerY = styleGroupY + S(23);
+        innerY = styleGroupY + S(21);
         AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"フォント:", SS_LEFT, 0, labelX, innerY + S(3), labelW, S(20), 0, state.uiFont));
         HWND fontCombo = AddToTab(kTabClockFormat, CreateChild(
             hwnd, state.hInstance, L"COMBOBOX", L"",
@@ -2544,7 +2551,7 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
             SendMessageW(fontCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl));
         }
 
-        innerY += S(29);
+        innerY += S(28);
         AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"サイズ (0=標準):", SS_LEFT, 0, labelX, innerY + S(3), labelW, S(20), 0, state.uiFont));
         AddToTab(kTabClockFormat, CreateChild(
             hwnd, state.hInstance, L"EDIT", L"",
@@ -2557,7 +2564,7 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
             ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE,
             fieldX + S(216), innerY, fieldW - S(216), S(23), kIdClockLineHeightEdit, state.uiFont));
 
-        innerY += S(29);
+        innerY += S(28);
         AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"文字の太さ:", SS_LEFT, 0, labelX, innerY + S(3), labelW, S(20), 0, state.uiFont));
         HWND weightCombo = AddToTab(kTabClockFormat, CreateChild(
             hwnd, state.hInstance, L"COMBOBOX", L"",
@@ -2567,7 +2574,7 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
             SendMessageW(weightCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wName));
         }
 
-        innerY += S(29);
+        innerY += S(28);
         AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"STATIC", L"余白 (左/上/右/下):", SS_LEFT, 0, labelX, innerY + S(3), labelW, S(20), 0, state.uiFont));
         const int mBoxW = S(68);
         const int mGap = S(10);
@@ -2576,14 +2583,21 @@ void BuildControls(HWND hwnd, QuickActionState& state) {
         AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, fieldX + (mBoxW + mGap) * 2, innerY, mBoxW, S(23), kIdClockMarginRightEdit, state.uiFont));
         AddToTab(kTabClockFormat, CreateChild(hwnd, state.hInstance, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, fieldX + (mBoxW + mGap) * 3, innerY, mBoxW, S(23), kIdClockMarginBottomEdit, state.uiFont));
 
-        innerY += S(31);
+        innerY += S(29);
         AddToTab(kTabClockFormat, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
             L"親コンテナの高さ・余白制限を緩和する（細いタスクバーでの見切れ防止）",
             BS_AUTOCHECKBOX | WS_TABSTOP, 0,
             labelX, innerY, gw - S(28), S(22), kIdClockRelaxClipCheck, state.uiFont));
 
-        y += S(190);
+        innerY += S(24);
+        AddToTab(kTabClockFormat, CreateChild(
+            hwnd, state.hInstance, L"BUTTON",
+            L"ステータスバッジ用の余白を常に確保する（横揺れ防止）",
+            BS_AUTOCHECKBOX | WS_TABSTOP, 0,
+            labelX, innerY, gw - S(28), S(22), kIdClockReserveBadgeSpaceCheck, state.uiFont));
+
+        y += S(208);
         AddToTab(kTabClockFormat, CreateChild(
             hwnd, state.hInstance, L"BUTTON",
             L"Windows 起動時に UClock を自動起動する（スタートアップにショートカットを作成）",

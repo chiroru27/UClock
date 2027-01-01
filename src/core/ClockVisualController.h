@@ -23,6 +23,7 @@
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 
 #include "common/Config.h"
+#include "core/SlotWidthAnimator.h"
 
 #include <array>
 #include <atomic>
@@ -63,6 +64,9 @@ public:
     // IVisualTreeServiceCallback2::OnVisualTreeChange (Remove) から呼ばれる
     void OnElementRemoved(InstanceHandle handle);
 
+    // AdviseVisualTreeChange の初回走査完了後に呼び、保留していたアタッチ候補を安全に反映する
+    void FlushPendingAttaches();
+
     // AdviseVisualTreeChange が他ツール (TranslucentTB 等) と競合した際の直接探索フォールバック
     // 要素名で一致しない場合は現在時刻テキスト一致による自動検出も行う
     bool AttachViaDiagnosticsFallback(IXamlDiagnostics* diag);
@@ -92,7 +96,13 @@ public:
     // 終了シグナル (IPC) を発行して安全終了をトリガー
     void RequestShutdown();
 
-    // 全ての変更を XAML UI スレッド上で元に戻してタイマー・イベントを停止
+    // 通常終了用：時計・タイマー・フック等を 100% 原状回復して休止状態へ移行（XAML 起点のみ保持）
+    void SuspendAndRestore();
+
+    // 休止状態からの即再開：最新 uclock.ini を再読込し、AdviseVisualTreeChange なしで時計へ再アタッチ
+    bool ResumeFromStandby(IXamlDiagnostics* diag);
+
+    // 全ての変更を XAML UI スレッド上で元に戻してタイマー・イベントを停止（完全終了）
     void ShutdownAndRestore();
 
     // ローダー側高精度タッチパッド監視からの 2 本指スクロール delta を受信
@@ -221,6 +231,16 @@ private:
         winrt::weak_ref<winrt::Windows::UI::Xaml::Shapes::Ellipse> pinDot;
         winrt::weak_ref<winrt::Windows::UI::Xaml::Shapes::Ellipse> pickedColorDot;
 
+        // 余白確保 OFF（完全自然幅）時の左バッジ開閉スライド＋フェードアニメーション状態
+        double animatedBadgeWidth = 0.0;
+        double lastActiveBadgeWidth = 10.0;
+        bool badgeWidthAnimInitialized = false;
+        std::chrono::steady_clock::time_point lastBadgeAnimTime{};
+        // スロット横幅の共通トランジション＆アクション幅ロック管理
+        enum class SlotVisualMode { Normal, TemporaryText, Overlay };
+        SlotVisualMode lastVisualMode = SlotVisualMode::Normal;
+        SlotWidthAnimator slotWidthAnim;
+
         // 定型テキストスロット／絵の具パレット共用の 2 段 XAML レイアウト
         winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::Grid> snippetPanel;
         winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::TextBlock> snippetIconBlock;
@@ -306,7 +326,7 @@ private:
         bool dumpTree);
     void ScanSubtreeByCurrentTimeOnUiThread(
         const winrt::Windows::UI::Xaml::DependencyObject& node);
-    void ApplyStyleAndText(ClockBinding& binding, const UClockConfig& cfg);
+    void ApplyStyleAndText(ClockBinding& binding, const UClockConfig& cfg, bool animateSlotWidth = false);
     void UpdateClockTextOnly(ClockBinding& binding, const UClockConfig& cfg);
     void RefreshAllBindingsOnUiThread();
     void PerformCopySnippet(const UClockConfig& cfg, int slotIndex, bool showClockFeedback = false);
@@ -332,6 +352,8 @@ private:
     void SetNativeToolTipsSuppressed(ClockBinding& binding, bool suppress);
     void SyncHintTooltip(const std::wstring& hintText);
     void RestoreBindingOnUiThread(ClockBinding& binding);
+    void DetachExpiredBindingOnUiThread(const std::shared_ptr<ClockBinding>& binding);
+    void RestoreBindingsSnapshot(std::vector<std::shared_ptr<ClockBinding>>& snapshot);
     void ShowContextMenuOnUiThread(
         const std::shared_ptr<ClockBinding>& binding,
         POINT cursorPt,
@@ -345,6 +367,12 @@ private:
         void* elementKey = nullptr;
     };
 
+    struct PendingAttachItem {
+        winrt::Windows::UI::Core::CoreDispatcher dispatcher{ nullptr };
+        winrt::weak_ref<winrt::Windows::UI::Xaml::FrameworkElement> element;
+        InstanceHandle handle = 0;
+    };
+
     HMODULE m_dllModule = nullptr;
     std::wstring m_baseDir;
     std::wstring m_iniPath;
@@ -354,6 +382,9 @@ private:
     QuickActionRuntime m_qa;
     std::vector<std::shared_ptr<ClockBinding>> m_bindings;
     std::vector<ObservedXamlSeed> m_observedSeeds;
+    bool m_adviseCompleted = false;
+    std::vector<PendingAttachItem> m_pendingAttachItems;
+    std::atomic<bool> m_suspended{ false };
     std::atomic<bool> m_shuttingDown{ false };
 };
 

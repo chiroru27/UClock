@@ -187,7 +187,7 @@ void ClockVisualController::OnElementAdded(
     InstanceHandle handle,
     const wchar_t* typeName,
     const wchar_t* elementName) {
-    if (m_shuttingDown.load() || !diag) {
+    if (m_shuttingDown.load() || m_suspended.load() || !diag) {
         return;
     }
 
@@ -250,24 +250,65 @@ void ClockVisualController::OnElementAdded(
         return;
     }
 
+    // AdviseVisualTreeChange の初回走査が完了する前（m_adviseCompleted == false）に
+    // UI スレッドで TryAttachElementOnUiThread が走り出すと、走査中の XAML ビジュアルツリーへ
+    // 子要素が挿入されて Windows.UI.Xaml.dll 内部でクラッシュ (0xc000027b) する。
+    // そのため走査完了までは保留キューへ積むだけにし、完了後に FlushPendingAttaches() で一括反映する。
+    winrt::weak_ref<xaml::FrameworkElement> weakFe = fe;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_adviseCompleted) {
+            m_pendingAttachItems.push_back(PendingAttachItem{ dispatcher, weakFe, handle });
+            return;
+        }
+    }
+
     auto weakSelf = weak_from_this();
-    if (dispatcher.HasThreadAccess()) {
-        TryAttachElementOnUiThread(fe, handle);
-    } else {
-        // UI スレッド上で安全にアタッチ処理を行う
-        winrt::weak_ref<xaml::FrameworkElement> weakFe = fe;
+    try {
         dispatcher.RunAsync(coreui::CoreDispatcherPriority::Normal, [weakSelf, weakFe, handle]() {
             if (auto self = weakSelf.lock()) {
+                if (self->m_shuttingDown.load() || self->m_suspended.load()) return;
                 if (auto strongFe = weakFe.get()) {
                     self->TryAttachElementOnUiThread(strongFe, handle);
                 }
             }
         });
+    } catch (...) {
+    }
+}
+
+void ClockVisualController::FlushPendingAttaches() {
+    std::vector<PendingAttachItem> pending;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_adviseCompleted = true;
+        pending.swap(m_pendingAttachItems);
+    }
+    if (m_shuttingDown.load() || m_suspended.load()) {
+        return;
+    }
+
+    auto weakSelf = weak_from_this();
+    for (const auto& item : pending) {
+        if (!item.dispatcher) continue;
+        try {
+            item.dispatcher.RunAsync(
+                coreui::CoreDispatcherPriority::Normal,
+                [weakSelf, weakFe = item.element, handle = item.handle]() {
+                    if (auto self = weakSelf.lock()) {
+                        if (self->m_shuttingDown.load() || self->m_suspended.load()) return;
+                        if (auto strongFe = weakFe.get()) {
+                            self->TryAttachElementOnUiThread(strongFe, handle);
+                        }
+                    }
+                });
+        } catch (...) {
+        }
     }
 }
 
 void ClockVisualController::OnElementRemoved(InstanceHandle handle) {
-    if (handle == 0) {
+    if (handle == 0 || m_suspended.load()) {
         return;
     }
 
@@ -297,19 +338,16 @@ void ClockVisualController::OnElementRemoved(InstanceHandle handle) {
         }
     }
 
+    // OnVisualTreeChange(Remove) コールバック中も同期でツリー変更しないよう常に RunAsync で復元する
     auto weakSelf = weak_from_this();
     for (const auto& b : removed) {
         if (!b || !b->dispatcher) continue;
         try {
-            if (b->dispatcher.HasThreadAccess()) {
-                RestoreBindingOnUiThread(*b);
-            } else {
-                b->dispatcher.RunAsync(coreui::CoreDispatcherPriority::High, [weakSelf, b]() {
-                    if (auto self = weakSelf.lock()) {
-                        self->RestoreBindingOnUiThread(*b);
-                    }
-                });
-            }
+            b->dispatcher.RunAsync(coreui::CoreDispatcherPriority::High, [weakSelf, b]() {
+                if (auto self = weakSelf.lock()) {
+                    self->RestoreBindingOnUiThread(*b);
+                }
+            });
         } catch (...) {
         }
     }
@@ -389,7 +427,7 @@ void ClockVisualController::ScanSubtreeByCurrentTimeOnUiThread(
 }
 
 bool ClockVisualController::AttachViaDiagnosticsFallback(IXamlDiagnostics* diag) {
-    if (m_shuttingDown.load()) {
+    if (m_shuttingDown.load() || m_suspended.load()) {
         return false;
     }
 
@@ -996,7 +1034,7 @@ void ClockVisualController::CollectTextBlocks(
 void ClockVisualController::TryAttachElementOnUiThread(
     const xaml::FrameworkElement& element,
     InstanceHandle handle) {
-    if (m_shuttingDown.load() || !element) {
+    if (m_shuttingDown.load() || m_suspended.load() || !element) {
         return;
     }
 
@@ -1300,8 +1338,8 @@ void ClockVisualController::TryAttachElementOnUiThread(
             }
         }
 
-        // スタイルとカスタム書式を初回適用
-        ApplyStyleAndText(*binding, cfg);
+        // スタイルとカスタム書式を初回適用（OS アニメーション ON 時は標準時計幅から滑らかに移行）
+        ApplyStyleAndText(*binding, cfg, true);
 
         // OS 側が毎分テキストを上書きした際も即座にカスタム書式へ戻すプロパティ変更監視
         auto weakSelf = weak_from_this();
@@ -1312,7 +1350,7 @@ void ClockVisualController::TryAttachElementOnUiThread(
                 try {
                     auto self = weakSelf.lock();
                     auto b = weakBinding.lock();
-                    if (!self || !b || self->m_shuttingDown.load() || b->isApplyingText) {
+                    if (!self || !b || self->m_shuttingDown.load() || self->m_suspended.load() || b->isApplyingText) {
                         return;
                     }
                     UClockConfig latestCfg;
@@ -1333,7 +1371,7 @@ void ClockVisualController::TryAttachElementOnUiThread(
                 try {
                     auto self = weakSelf.lock();
                     auto b = weakBinding.lock();
-                    if (!self || !b || self->m_shuttingDown.load()) {
+                    if (!self || !b || self->m_shuttingDown.load() || self->m_suspended.load()) {
                         return;
                     }
                     args.Handled(true);
@@ -1379,7 +1417,7 @@ void ClockVisualController::TryAttachElementOnUiThread(
             [weakSelf](const xaml::UIElement&, const input::ContextRequestedEventArgs& args) {
                 try {
                     auto self = weakSelf.lock();
-                    if (self && !self->m_shuttingDown.load()) {
+                    if (self && !self->m_shuttingDown.load() && !self->m_suspended.load()) {
                         args.Handled(true);
                     }
                 } catch (...) {
@@ -1392,7 +1430,7 @@ void ClockVisualController::TryAttachElementOnUiThread(
                 const winrt::Windows::Foundation::IInspectable&,
                 const input::PointerRoutedEventArgs& args) {
                 auto self = weakSelf.lock();
-                if (!self || self->m_shuttingDown.load()) return;
+                if (!self || self->m_shuttingDown.load() || self->m_suspended.load()) return;
 
                 UClockConfig latestCfg;
                 {
@@ -1429,7 +1467,7 @@ void ClockVisualController::TryAttachElementOnUiThread(
                 const input::PointerRoutedEventArgs&) {
                 try {
                     auto self = weakSelf.lock();
-                    if (!self || self->m_shuttingDown.load()) return;
+                    if (!self || self->m_shuttingDown.load() || self->m_suspended.load()) return;
                     self->HandlePointerEntered();
                 } catch (...) {
                 }
@@ -1447,7 +1485,7 @@ void ClockVisualController::TryAttachElementOnUiThread(
                 const input::PointerRoutedEventArgs&) {
                 try {
                     auto self = weakSelf.lock();
-                    if (!self || self->m_shuttingDown.load()) return;
+                    if (!self || self->m_shuttingDown.load() || self->m_suspended.load()) return;
                     self->HandlePointerExited();
                 } catch (...) {
                 }
@@ -1491,7 +1529,7 @@ void ClockVisualController::TryAttachElementOnUiThread(
                 const input::DoubleTappedRoutedEventArgs& args) {
                 try {
                     auto self = weakSelf.lock();
-                    if (!self || self->m_shuttingDown.load()) return;
+                    if (!self || self->m_shuttingDown.load() || self->m_suspended.load()) return;
 
                     UClockConfig latestCfg;
                     {
@@ -1509,9 +1547,11 @@ void ClockVisualController::TryAttachElementOnUiThread(
             winrt::box_value(binding->doubleTappedHandler),
             true);
 
-        // 秒単位更新＆タイマー・点滅監視用の DispatcherTimer を開始（通常待機は省電力間隔）
+        // 秒単位更新＆タイマー・点滅監視用の DispatcherTimer を開始（起動直後アニメ中は 60fps で即駆動）
         xaml::DispatcherTimer timer;
-        const int initialTickMs = std::clamp(cfg.updateIntervalMs, 100, 1000);
+        const int initialTickMs = binding->slotWidthAnim.IsAnimating()
+            ? 16
+            : std::clamp(cfg.updateIntervalMs, 100, 1000);
         binding->currentTickIntervalMs = initialTickMs;
         timer.Interval(std::chrono::milliseconds(initialTickMs));
         binding->timerTickToken = timer.Tick(
@@ -1521,7 +1561,12 @@ void ClockVisualController::TryAttachElementOnUiThread(
                 try {
                     auto self = weakSelf.lock();
                     auto b = weakBinding.lock();
-                    if (!self || !b || self->m_shuttingDown.load()) {
+                    if (!self || !b || self->m_shuttingDown.load() || self->m_suspended.load()) {
+                        return;
+                    }
+                    if (!b->primaryTextBlock.get()) {
+                        // モニター切断等で時計要素が破棄されていた場合はタイマー・フックを自動後始末する
+                        self->DetachExpiredBindingOnUiThread(b);
                         return;
                     }
                     UClockConfig latestCfg;

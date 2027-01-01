@@ -593,7 +593,7 @@ LRESULT CALLBACK ClockVisualController::UiThreadMouseHookProc(int nCode, WPARAM 
 }
 
 void ClockVisualController::NotifyTouchpadWheel(int delta) {
-    if (m_shuttingDown.load() || delta == 0) {
+    if (m_shuttingDown.load() || m_suspended.load() || delta == 0) {
         return;
     }
 
@@ -655,7 +655,7 @@ void ClockVisualController::NotifyTouchpadWheel(int delta) {
 }
 
 bool ClockVisualController::TryHandleUiThreadMouseWheel(int delta) {
-    if (m_shuttingDown.load() || delta == 0) {
+    if (m_shuttingDown.load() || m_suspended.load() || delta == 0) {
         return false;
     }
 
@@ -705,7 +705,7 @@ void ClockVisualController::StartDeferredSingleClickTimerOnUiThread() {
                     }
                 }
                 auto self = weakSelf.lock();
-                if (!self || self->m_shuttingDown.load()) return;
+                if (!self || self->m_shuttingDown.load() || self->m_suspended.load()) return;
 
                 bool shouldFireSingle = false;
                 {
@@ -836,7 +836,7 @@ bool ClockVisualController::TryConsumeLeftMouseDown() {
                           inspectDoubleClicked, originDoubleClicked, scheduleDeferredSingle]() {
         try {
             auto self = weakSelf.lock();
-            if (!self || self->m_shuttingDown.load()) return;
+            if (!self || self->m_shuttingDown.load() || self->m_suspended.load()) return;
 
             if (wasBlinking) {
                 self->StopDeferredSingleClickTimerOnUiThread();

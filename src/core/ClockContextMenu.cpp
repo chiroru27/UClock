@@ -58,7 +58,7 @@ void ClockVisualController::ShowContextMenuOnUiThread(
     POINT cursorPt,
     winrt::Windows::Foundation::Point localPos,
     bool hasLocalPos) {
-    if (!binding || m_shuttingDown.load()) {
+    if (!binding || m_shuttingDown.load() || m_suspended.load()) {
         return;
     }
 

@@ -358,6 +358,7 @@ UClockConfig ConfigManager::Load(const std::wstring& iniPath) {
     cfg.marginRight = SanitizeClampedDouble(GetDouble(ini, L"Style", L"MarginRight", cfg.marginRight), kMinMarginPx, kMaxMarginPx, cfg.marginRight);
     cfg.marginBottom = SanitizeClampedDouble(GetDouble(ini, L"Style", L"MarginBottom", cfg.marginBottom), kMinMarginPx, kMaxMarginPx, cfg.marginBottom);
     cfg.relaxParentClip = (GetInt(ini, L"Style", L"RelaxParentClip", 1) != 0);
+    cfg.reserveBadgeSpace = (GetInt(ini, L"Style", L"ReserveBadgeSpace", 1) != 0);
 
     // [QuickAction]
     cfg.doubleClickAction = NormalizeDoubleClickAction(
@@ -493,7 +494,9 @@ bool ConfigManager::Save(const std::wstring& iniPath, const UClockConfig& cfg) {
         << L"MarginRight=" << FormatNumber(safeMarginRight, false) << L"\r\n"
         << L"MarginBottom=" << FormatNumber(safeMarginBottom, false) << L"\r\n"
         << L"; 親コンテナの最大高さ・余白制限を自動緩和する (1=有効 / 0=無効)\r\n"
-        << L"RelaxParentClip=" << (cfg.relaxParentClip ? 1 : 0) << L"\r\n\r\n"
+        << L"RelaxParentClip=" << (cfg.relaxParentClip ? 1 : 0) << L"\r\n"
+        << L"; ステータスバッジ用の余白を常に確保する (1=横揺れ防止 / 0=自然幅＋開閉アニメーション)\r\n"
+        << L"ReserveBadgeSpace=" << (cfg.reserveBadgeSpace ? 1 : 0) << L"\r\n\r\n"
         << L"[QuickAction]\r\n"
         << L"; ダブルクリック時の動作 (None / OpenSettings / CopySnippet / StartTimer / ExecuteShortcut / ToggleCaffeine / StartEyedropper / StartWindowPin)\r\n"
         << L"DoubleClickAction=" << NormalizeDoubleClickAction(cfg.doubleClickAction) << L"\r\n"

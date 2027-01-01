@@ -117,7 +117,7 @@ HRESULT STDMETHODCALLTYPE UClockTapSite::OnVisualTreeChange(
     ParentChildRelation /*relation*/,
     VisualElement element,
     VisualMutationType mutationType) {
-    if (m_shutdownStarted.load()) {
+    if (m_shutdownStarted.load() || m_standby.load()) {
         return S_OK;
     }
 
@@ -219,6 +219,10 @@ void UClockTapSite::WorkerThreadMain() {
             m_visualTreeAdvised.store(true);
             ready = true;
             Logger::Info(L"UClockCore の XAML 監視 (AdviseVisualTreeChange) を開始しました。");
+            // 初回ビジュアルツリー走査が完全に終わった後に、保留していた時計候補を安全にアタッチする
+            if (controller) {
+                controller->FlushPendingAttaches();
+            }
         } else {
             Logger::Warn(
                 L"AdviseVisualTreeChange の登録に失敗しました (hr=" + FormatHr(adviseHr) +
@@ -270,6 +274,8 @@ void UClockTapSite::WorkerThreadMain() {
 
 void UClockTapSite::IpcMonitorLoop() {
     HANDLE hShutdown = CreateEventW(nullptr, TRUE, FALSE, ipc::kShutdownEventName);
+    HANDLE hFullShutdown = CreateEventW(nullptr, TRUE, FALSE, ipc::kFullShutdownEventName);
+    HANDLE hResume = CreateEventW(nullptr, FALSE, FALSE, ipc::kResumeEventName);
     HANDLE hReload = CreateEventW(nullptr, FALSE, FALSE, ipc::kReloadConfigEventName);
     HANDLE hCancelTimer = CreateEventW(nullptr, FALSE, FALSE, ipc::kCancelTimerEventName);
     HANDLE hEyedropperSlotChanged = CreateEventW(nullptr, FALSE, FALSE, ipc::kEyedropperSlotChangedEventName);
@@ -278,7 +284,8 @@ void UClockTapSite::IpcMonitorLoop() {
     HANDLE hTouchpadWheel = CreateEventW(nullptr, FALSE, FALSE, ipc::kTouchpadWheelEventName);
     HANDLE hWindowPinResult = CreateEventW(nullptr, FALSE, FALSE, ipc::kWindowPinResultEventName);
 
-    if (!hShutdown || !hReload || !hCancelTimer || !hEyedropperSlotChanged || !hEyedropperResult ||
+    if (!hShutdown || !hFullShutdown || !hResume || !hReload || !hCancelTimer ||
+        !hEyedropperSlotChanged || !hEyedropperResult ||
         !hSearchElement || !hTouchpadWheel || !hWindowPinResult) {
         if (hWindowPinResult) CloseHandle(hWindowPinResult);
         if (hTouchpadWheel) CloseHandle(hTouchpadWheel);
@@ -286,13 +293,25 @@ void UClockTapSite::IpcMonitorLoop() {
         if (hEyedropperResult) CloseHandle(hEyedropperResult);
         if (hEyedropperSlotChanged) CloseHandle(hEyedropperSlotChanged);
         if (hCancelTimer) CloseHandle(hCancelTimer);
-        if (hShutdown) CloseHandle(hShutdown);
         if (hReload) CloseHandle(hReload);
+        if (hResume) CloseHandle(hResume);
+        if (hFullShutdown) CloseHandle(hFullShutdown);
+        if (hShutdown) CloseHandle(hShutdown);
         return;
     }
 
     HANDLE hSharedMap = nullptr;
     ipc::SharedActionState* sharedView = nullptr;
+    auto releaseSharedView = [&]() {
+        if (sharedView) {
+            UnmapViewOfFile(sharedView);
+            sharedView = nullptr;
+        }
+        if (hSharedMap) {
+            CloseHandle(hSharedMap);
+            hSharedMap = nullptr;
+        }
+    };
     auto ensureSharedView = [&]() -> ipc::SharedActionState* {
         if (sharedView) {
             return sharedView;
@@ -311,7 +330,8 @@ void UClockTapSite::IpcMonitorLoop() {
         return sharedView;
     };
 
-    HANDLE handles[8] = {
+    HANDLE handles[9] = {
+        hFullShutdown,
         hShutdown,
         hReload,
         hCancelTimer,
@@ -322,12 +342,83 @@ void UClockTapSite::IpcMonitorLoop() {
         hWindowPinResult
     };
     while (!m_stopMonitor.load()) {
-        const DWORD res = WaitForMultipleObjects(8, handles, FALSE, 500);
+        const DWORD res = WaitForMultipleObjects(9, handles, FALSE, 500);
         if (res == WAIT_OBJECT_0) {
-            Logger::Info(L"終了イベントを受信しました。時計を標準状態へ復元します。");
+            Logger::Info(L"完全終了イベントを受信しました。時計を標準状態へ復元して完全終了します。");
+            releaseSharedView();
             ShutdownAndRestore();
             break;
         } else if (res == WAIT_OBJECT_0 + 1) {
+            if (WaitForSingleObject(hFullShutdown, 0) == WAIT_OBJECT_0) {
+                Logger::Info(L"完全終了イベントを受信しました。時計を標準状態へ復元して完全終了します。");
+                releaseSharedView();
+                ShutdownAndRestore();
+                break;
+            }
+
+            // 通常終了：時計・タイマー・フックを 100% 原状回復し、AdviseVisualTreeChange を
+            // 再実行せずに済むよう最小限の休止待機（CPU 0%）へ移行する
+            Logger::Info(L"終了イベントを受信しました。時計を標準状態へ復元して休止待機へ移行します。");
+            m_standby.store(true);
+            std::shared_ptr<ClockVisualController> controller;
+            winrt::com_ptr<IXamlDiagnostics> diag;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                controller = m_controller;
+                diag = m_xamlDiagnostics;
+            }
+            if (controller) {
+                controller->SuspendAndRestore();
+            }
+            releaseSharedView();
+            // ローダー側が hShutdown を受け取る前に消さないよう、ここでは hShutdown をリセットしない
+            ResetEvent(hResume);
+
+            // ローダーへ休止中であることを示すマーカーイベントを先に作成してからクリーンアップ完了を通知
+            HANDLE hStandbyMarker = CreateEventW(nullptr, TRUE, TRUE, ipc::kCoreStandbyEventName);
+            SignalNamedEvent(ipc::kCleanupDoneEventName);
+            Logger::Info(L"=== UClockCore 休止待機中 ===");
+
+            HANDLE standbyHandles[2] = { hResume, hFullShutdown };
+            bool resumed = false;
+            while (!m_stopMonitor.load()) {
+                const DWORD sRes = WaitForMultipleObjects(2, standbyHandles, FALSE, 1000);
+                if (sRes == WAIT_OBJECT_0) {
+                    if (hStandbyMarker) {
+                        CloseHandle(hStandbyMarker);
+                        hStandbyMarker = nullptr;
+                    }
+                    // 再開が確定した時点で hShutdown を確実にクリアしてから通常監視へ戻る
+                    ResetEvent(hShutdown);
+                    m_standby.store(false);
+                    if (controller && controller->ResumeFromStandby(diag.get())) {
+                        SignalNamedEvent(ipc::kReadyEventName);
+                        resumed = true;
+                        break;
+                    }
+                    // 再アタッチに失敗した場合は完全終了へフォールバック
+                    Logger::Warn(L"休止からの復帰に失敗したため完全終了します。");
+                    ShutdownAndRestore();
+                    break;
+                } else if (sRes == WAIT_OBJECT_0 + 1) {
+                    if (hStandbyMarker) {
+                        CloseHandle(hStandbyMarker);
+                        hStandbyMarker = nullptr;
+                    }
+                    ShutdownAndRestore();
+                    break;
+                }
+            }
+
+            if (hStandbyMarker) {
+                CloseHandle(hStandbyMarker);
+                hStandbyMarker = nullptr;
+            }
+            if (!resumed) {
+                break;
+            }
+            continue;
+        } else if (res == WAIT_OBJECT_0 + 2) {
             Logger::Info(L"設定再読み込みイベントを受信しました。");
             std::shared_ptr<ClockVisualController> controller;
             winrt::com_ptr<IXamlDiagnostics> diag;
@@ -342,7 +433,7 @@ void UClockTapSite::IpcMonitorLoop() {
                     controller->AttachViaDiagnosticsFallback(diag.get());
                 }
             }
-        } else if (res == WAIT_OBJECT_0 + 2) {
+        } else if (res == WAIT_OBJECT_0 + 3) {
             Logger::Info(L"タイマーキャンセル確定イベントを受信しました。");
             std::shared_ptr<ClockVisualController> controller;
             {
@@ -352,7 +443,7 @@ void UClockTapSite::IpcMonitorLoop() {
             if (controller) {
                 controller->RequestCancelTimer();
             }
-        } else if (res == WAIT_OBJECT_0 + 3) {
+        } else if (res == WAIT_OBJECT_0 + 4) {
             int activeSlot = 0;
             if (auto* st = ensureSharedView()) {
                 activeSlot = st->eyedropperActiveSlot;
@@ -365,7 +456,7 @@ void UClockTapSite::IpcMonitorLoop() {
             if (controller) {
                 controller->NotifyEyedropperSlotChanged(activeSlot);
             }
-        } else if (res == WAIT_OBJECT_0 + 4) {
+        } else if (res == WAIT_OBJECT_0 + 5) {
             int resultMode = 0;
             int resultSlot = 0;
             uint32_t rgb24 = 0;
@@ -385,7 +476,7 @@ void UClockTapSite::IpcMonitorLoop() {
             if (controller) {
                 controller->NotifyEyedropperResult(resultMode, resultSlot, rgb24, hexText);
             }
-        } else if (res == WAIT_OBJECT_0 + 5) {
+        } else if (res == WAIT_OBJECT_0 + 6) {
             POINT clickPt{};
             if (auto* st = ensureSharedView()) {
                 clickPt.x = st->searchClickX;
@@ -413,7 +504,7 @@ void UClockTapSite::IpcMonitorLoop() {
                 wcsncpy_s(st->searchSampleText, sr.sampleText.c_str(), _TRUNCATE);
             }
             SignalNamedEvent(ipc::kSearchElementResultEventName);
-        } else if (res == WAIT_OBJECT_0 + 6) {
+        } else if (res == WAIT_OBJECT_0 + 7) {
             int delta = 0;
             if (auto* st = ensureSharedView()) {
                 delta = static_cast<int>(
@@ -429,7 +520,7 @@ void UClockTapSite::IpcMonitorLoop() {
                     controller->NotifyTouchpadWheel(delta);
                 }
             }
-        } else if (res == WAIT_OBJECT_0 + 7) {
+        } else if (res == WAIT_OBJECT_0 + 8) {
             int resultMode = 0;
             std::vector<PinnedWindowInfo> pinnedList;
             if (auto* st = ensureSharedView()) {
@@ -462,14 +553,7 @@ void UClockTapSite::IpcMonitorLoop() {
         }
     }
 
-    if (sharedView) {
-        UnmapViewOfFile(sharedView);
-        sharedView = nullptr;
-    }
-    if (hSharedMap) {
-        CloseHandle(hSharedMap);
-        hSharedMap = nullptr;
-    }
+    releaseSharedView();
 
     CloseHandle(hWindowPinResult);
     CloseHandle(hTouchpadWheel);
@@ -478,6 +562,8 @@ void UClockTapSite::IpcMonitorLoop() {
     CloseHandle(hEyedropperSlotChanged);
     CloseHandle(hCancelTimer);
     CloseHandle(hReload);
+    CloseHandle(hResume);
+    CloseHandle(hFullShutdown);
     CloseHandle(hShutdown);
 }
 

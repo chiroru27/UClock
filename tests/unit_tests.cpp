@@ -579,6 +579,7 @@ void TestFeature6_PortableIniPersistenceAndFuzz() {
         src.marginRight = 3.0;
         src.marginBottom = 1.0;
         src.relaxParentClip = false;
+        src.reserveBadgeSpace = false;
         src.doubleClickAction = L"StartEyedropper";
         src.doubleClickSuppressNotification = false;
         src.timerMinutes = 45;
@@ -631,6 +632,7 @@ void TestFeature6_PortableIniPersistenceAndFuzz() {
         CHECK_NEAR(dst.marginRight, src.marginRight, 1e-3);
         CHECK_NEAR(dst.marginBottom, src.marginBottom, 1e-3);
         CHECK_EQ(dst.relaxParentClip, src.relaxParentClip);
+        CHECK_EQ(dst.reserveBadgeSpace, src.reserveBadgeSpace);
         CHECK_EQ(dst.doubleClickAction, src.doubleClickAction);
         CHECK_EQ(dst.doubleClickSuppressNotification, src.doubleClickSuppressNotification);
         CHECK_EQ(dst.timerMinutes, src.timerMinutes);

@@ -102,20 +102,22 @@ std::wstring XamlInjector::DetectXamlRuntimeDllPath(DWORD explorerPid) {
     return detectedPath;
 }
 
-bool XamlInjector::HasConflictingCoreDllLoaded(
+LoadedCoreDllState XamlInjector::DetectLoadedCoreDllState(
     DWORD explorerPid,
     const std::wstring& targetCoreDllPath) {
     if (explorerPid == 0 || targetCoreDllPath.empty()) {
-        return false;
+        return LoadedCoreDllState::None;
     }
 
     HANDLE hProc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, explorerPid);
     if (!hProc) {
-        return false;
+        return LoadedCoreDllState::None;
     }
 
     const std::wstring targetBase = ExtractFileNameLower(targetCoreDllPath);
-    bool conflictFound = false;
+    bool sameFound = false;
+    bool diffFound = false;
+    std::wstring foundPath;
     std::vector<HMODULE> modules(1024);
     DWORD bytesNeeded = 0;
 
@@ -130,19 +132,34 @@ bool XamlInjector::HasConflictingCoreDllLoaded(
             wchar_t modPath[MAX_PATH]{};
             if (GetModuleFileNameExW(hProc, modules[i], modPath, MAX_PATH) > 0) {
                 const std::wstring base = ExtractFileNameLower(modPath);
-                if (base.starts_with(L"uclockcore") && base.ends_with(L".dll") && base != targetBase) {
-                    Logger::Info(
-                        L"explorer.exe (PID=" + std::to_wstring(explorerPid) +
-                        L") に別バージョンのコア DLL 残存を検出しました: " + std::wstring(modPath));
-                    conflictFound = true;
-                    break;
+                if (base.starts_with(L"uclockcore") && base.ends_with(L".dll")) {
+                    if (base != targetBase) {
+                        diffFound = true;
+                        foundPath = modPath;
+                        break;
+                    }
+                    sameFound = true;
+                    foundPath = modPath;
                 }
             }
         }
     }
 
     CloseHandle(hProc);
-    return conflictFound;
+
+    if (diffFound) {
+        Logger::Info(
+            L"explorer.exe (PID=" + std::to_wstring(explorerPid) +
+            L") に別バージョンのコア DLL 残存を検出しました: " + foundPath);
+        return LoadedCoreDllState::DifferentVersion;
+    }
+    if (sameFound) {
+        Logger::Info(
+            L"explorer.exe (PID=" + std::to_wstring(explorerPid) +
+            L") に前回のコア DLL 残存を検出しました: " + foundPath);
+        return LoadedCoreDllState::SameVersion;
+    }
+    return LoadedCoreDllState::None;
 }
 
 HRESULT XamlInjector::InjectTap(

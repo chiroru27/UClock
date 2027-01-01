@@ -53,6 +53,7 @@ private:
     HMODULE m_dllModule = nullptr;
     std::mutex m_mutex;
     std::atomic<bool> m_shutdownStarted{ false };
+    std::atomic<bool> m_standby{ false };
     std::atomic<bool> m_stopMonitor{ false };
     std::atomic<bool> m_visualTreeAdvised{ false };
 

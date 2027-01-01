@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(UClock VERSION 1.4.1 LANGUAGES C CXX)
+project(UClock VERSION 1.4.2 LANGUAGES C CXX)
 
 # Windows / MSVC 環境向け設定
 if(NOT WIN32)

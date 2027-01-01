@@ -5,6 +5,13 @@
 
 namespace uclock::loader {
 
+// explorer.exe 内に既存の UClockCore*.dll がロード済みかどうかの判定結果
+enum class LoadedCoreDllState {
+    None,             // 未ロード（初回起動・エクスプローラー再起動直後）
+    SameVersion,      // 同一ファイル名（同一ハッシュ）の DLL が残存（通常終了後の再起動）
+    DifferentVersion, // 別ファイル名（別ハッシュ）の旧 DLL が残存（アップデート適用時）
+};
+
 // InitializeXamlDiagnosticsEx を利用して explorer.exe の XAML スレッドへ
 // UClockCore.dll (TAP) を注入するヘルパークラス
 class XamlInjector {
@@ -15,9 +22,8 @@ public:
     // explorer.exe がロードしている XAML ランタイム DLL パスを検出
     static std::wstring DetectXamlRuntimeDllPath(DWORD explorerPid);
 
-    // 対象 explorer.exe に、今回注入する DLL とは別ファイル名（別ハッシュ）の
-    // 旧 UClockCore*.dll がロード済みかどうかを判定する
-    static bool HasConflictingCoreDllLoaded(
+    // 対象 explorer.exe に既存の UClockCore*.dll がロード済みかを判定する
+    static LoadedCoreDllState DetectLoadedCoreDllState(
         DWORD explorerPid,
         const std::wstring& targetCoreDllPath);
 

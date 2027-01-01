@@ -24,6 +24,15 @@ constexpr wchar_t kLoaderMutexName[] = L"Local\\UClock_Loader_Mutex_v1";
 // 終了要求（ローダー --unload または右クリック「終了」からセット）
 constexpr wchar_t kShutdownEventName[] = L"Local\\UClock_Shutdown_Event_v1";
 
+// 完全終了要求（Shift 終了＋エクスプローラー再起動時など、休止させず完全解除する時にセット）
+constexpr wchar_t kFullShutdownEventName[] = L"Local\\UClock_FullShutdown_Event_v1";
+
+// 休止中のコア DLL を即再開させるイベント（ローダー -> コアDLL）
+constexpr wchar_t kResumeEventName[] = L"Local\\UClock_Resume_Event_v1";
+
+// コア DLL が休止待機中であることを示す存在確認用イベント（コアDLL が休止中のみ保持）
+constexpr wchar_t kCoreStandbyEventName[] = L"Local\\UClock_CoreStandby_Event_v1";
+
 // コアDLL が XAML への接続（SetSite）に成功した通知イベント
 constexpr wchar_t kReadyEventName[] = L"Local\\UClock_Ready_Event_v1";
 

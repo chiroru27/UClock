@@ -21,9 +21,20 @@ ClockVisualController::~ClockVisualController() {
     ShutdownAndRestore();
 }
 
-void ClockVisualController::ApplyStyleAndText(ClockBinding& binding, const UClockConfig& cfg) {
+void ClockVisualController::ApplyStyleAndText(
+    ClockBinding& binding,
+    const UClockConfig& cfg,
+    bool animateSlotWidth) {
     auto tb = binding.primaryTextBlock.get();
     if (!tb) return;
+
+    // 書式・フォント・余白設定の変更前スロット実幅を記憶（滑らかな伸縮アニメーションの開始幅）
+    double prevSlotW = 0.0;
+    if (animateSlotWidth) {
+        if (auto slotFe = binding.slotWidthContainer.get()) {
+            prevSlotW = binding.slotWidthAnim.GetEffectiveWidth(slotFe);
+        }
+    }
 
     if (!cfg.fontFamily.empty()) {
         tb.FontFamily(media::FontFamily(winrt::hstring(cfg.fontFamily)));
@@ -100,15 +111,44 @@ void ClockVisualController::ApplyStyleAndText(ClockBinding& binding, const UCloc
         }
     }
 
-    // 書式やフォント変更時は通常時計の基準幅をリセットして次の確定フレームで再計測する
+    // 書式やフォント変更時は通常時計の基準幅と幅アニメ状態をリセットして次の確定フレームで再計測する
     binding.normalClockWidth = 0.0;
     binding.fixedSlotWidth = 0.0;
     binding.wasSteadyNormalClock = false;
+    binding.lastVisualMode = ClockBinding::SlotVisualMode::Normal;
     if (auto slotFe = binding.slotWidthContainer.get()) {
-        slotFe.MinWidth(binding.origSlotMinWidth);
+        binding.slotWidthAnim.Reset(slotFe, binding.origSlotMinWidth, true);
+        slotFe.InvalidateMeasure();
+        slotFe.InvalidateArrange();
+    }
+    if (tb.MinWidth() != binding.origMinWidth) {
+        if (binding.origMinWidth <= 0.0) {
+            tb.ClearValue(xaml::FrameworkElement::MinWidthProperty());
+        } else {
+            tb.MinWidth(binding.origMinWidth);
+        }
     }
 
     UpdateClockTextOnly(binding, cfg);
+
+    // 設定変更（適用／再読み込み）でスロット幅が変わる場合は、共通モジュールで旧幅から新幅へ滑らかに伸縮する
+    if (animateSlotWidth && prevSlotW > 20.0) {
+        if (auto slotFe = binding.slotWidthContainer.get()) {
+            const double minTargetW = cfg.reserveBadgeSpace ? binding.fixedSlotWidth : 0.0;
+            if (binding.slotWidthAnim.BeginMeasureAndTransition(
+                    slotFe,
+                    binding.origSlotMinWidth,
+                    prevSlotW,
+                    minTargetW,
+                    false,
+                    std::chrono::steady_clock::now())) {
+                if (binding.timer && binding.currentTickIntervalMs != 16) {
+                    binding.currentTickIntervalMs = 16;
+                    binding.timer.Interval(std::chrono::milliseconds(16));
+                }
+            }
+        }
+    }
 }
 
 void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UClockConfig& cfg) {
@@ -387,12 +427,6 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
     // ローダー側の Win32 モダンヒントウィンドウを更新
     SyncHintTooltip(hintText);
 
-    // 状態に応じてタイマー間隔を自動調整（チャージ/バースト時は 60fps=16ms、点滅時は 30fps=33ms、通常時は省電力）
-    if (binding.timer && binding.currentTickIntervalMs != desiredTickMs) {
-        binding.currentTickIntervalMs = desiredTickMs;
-        binding.timer.Interval(std::chrono::milliseconds(desiredTickMs));
-    }
-
     if (displayText.empty()) {
         displayText = ClockFormatter::FormatNow(cfg.pattern, cfg.locale);
     }
@@ -647,112 +681,241 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
     }
 
     // 左側既存スペース内のバッジ表示（ポモドーロ⏱ / カフェインオレンジドット / ピン留め赤ドット / スポイト色ドット）
+    const ClockBinding::SlotVisualMode curVisualMode = useOverlay
+        ? ClockBinding::SlotVisualMode::Overlay
+        : ((isTemporaryMode || binding.largeTimerFontActive)
+            ? ClockBinding::SlotVisualMode::TemporaryText
+            : ClockBinding::SlotVisualMode::Normal);
+    const ClockBinding::SlotVisualMode prevVisualMode = binding.lastVisualMode;
+    const bool visualModeChanged = (curVisualMode != prevVisualMode);
+    const bool osAnimEnabled = SlotWidthAnimator::IsOsAnimationEnabled();
+
     const bool anyLeftBadge = !useOverlay && (showLeftBadge || showCaffeineDot || showPinDot || showPickedColorDot);
+    bool keepBadgeVisibleDuringClose = false;
+    bool badgeAnimating = false;
+
     if (auto leftHost = binding.leftBadgeHost.get()) {
-        const auto hVis = anyLeftBadge ? xaml::Visibility::Visible : xaml::Visibility::Collapsed;
-        if (leftHost.Visibility() != hVis) {
-            leftHost.Visibility(hVis);
-        }
-    }
-    if (auto badge = binding.timerBadgeBlock.get()) {
-        const auto targetVis = (showLeftBadge && !useOverlay && !showPickedColorDot)
-            ? xaml::Visibility::Visible
-            : xaml::Visibility::Collapsed;
-        if (badge.Visibility() != targetVis) {
-            badge.Visibility(targetVis);
-        }
-        if (std::abs(badge.Opacity() - targetOpacity) > 0.005) {
-            badge.Opacity(targetOpacity);
-        }
-    }
-    if (auto cafDot = binding.caffeineDot.get()) {
-        const bool vis = (showCaffeineDot && !useOverlay && !showPickedColorDot);
-        const auto cVis = vis ? xaml::Visibility::Visible : xaml::Visibility::Collapsed;
-        if (cafDot.Visibility() != cVis) {
-            cafDot.Visibility(cVis);
-        }
-        if (vis) {
-            if (showLeftBadge) {
-                // ポモドーロ稼働中と重なった場合は、既存スペース内で⏱アイコンの右上隅に小さく添える
-                cafDot.Width(4.5);
-                cafDot.Height(4.5);
-                cafDot.HorizontalAlignment(xaml::HorizontalAlignment::Right);
-                cafDot.VerticalAlignment(xaml::VerticalAlignment::Top);
-                cafDot.Margin(xaml::Thickness{ 0.0, -1.0, -2.0, 0.0 });
-            } else if (showPinDot) {
-                // カフェイン＋ピン留め同時有効時は既存スペース内で縦に 2 つ並べる（上＝オレンジ）
-                cafDot.Width(5.0);
-                cafDot.Height(5.0);
-                cafDot.HorizontalAlignment(xaml::HorizontalAlignment::Center);
-                cafDot.VerticalAlignment(xaml::VerticalAlignment::Center);
-                cafDot.Margin(xaml::Thickness{ 0.0, 0.0, 0.0, 13.0 });
+        if (cfg.reserveBadgeSpace || useOverlay || !osAnimEnabled) {
+            // 余白確保 ON・オーバーレイ表示中・OS アニメーション無効時は即時切替
+            if (useOverlay || !osAnimEnabled) {
+                binding.animatedBadgeWidth = 0.0;
+            }
+            binding.badgeWidthAnimInitialized = false;
+            binding.lastBadgeAnimTime = {};
+            leftHost.ClearValue(xaml::FrameworkElement::WidthProperty());
+            leftHost.Margin(xaml::Thickness{ 0.0, 0.0, 5.0, 0.0 });
+            leftHost.Opacity(1.0);
+            const auto hVis = anyLeftBadge ? xaml::Visibility::Visible : xaml::Visibility::Collapsed;
+            if (leftHost.Visibility() != hVis) {
+                leftHost.Visibility(hVis);
+            }
+        } else {
+            // 余白確保 OFF（完全自然幅）：バッジ幅と右マージン・不透明度を 60fps イーズアウトで滑らかに開閉する
+            // ただしモード切替フレームは SlotWidthAnimator 1 本に幅遷移を任せるため、バッジの途中幅を残さず即確定する
+            if (visualModeChanged) {
+                binding.badgeWidthAnimInitialized = false;
+            }
+            const double badgeSize = (cfg.fontSize > 0.0) ? std::clamp(cfg.fontSize + 1.5, 11.0, 18.0) : 13.0;
+            double targetBadgeW = 0.0;
+            if (anyLeftBadge) {
+                if (showPickedColorDot) {
+                    targetBadgeW = 11.0;
+                } else if (showLeftBadge) {
+                    targetBadgeW = badgeSize + 2.0;
+                } else {
+                    targetBadgeW = 7.0;
+                }
+                binding.lastActiveBadgeWidth = targetBadgeW;
+            }
+
+            if (!binding.badgeWidthAnimInitialized) {
+                binding.animatedBadgeWidth = targetBadgeW;
+                binding.badgeWidthAnimInitialized = true;
+                binding.lastBadgeAnimTime = now;
             } else {
-                // カフェイン単独時は左側の上下中央に直径 5.5px のオレンジドットを配置
-                cafDot.Width(5.5);
-                cafDot.Height(5.5);
-                cafDot.HorizontalAlignment(xaml::HorizontalAlignment::Center);
-                cafDot.VerticalAlignment(xaml::VerticalAlignment::Center);
-                cafDot.Margin(xaml::Thickness{ 0.0, 0.0, 0.0, 0.0 });
+                double dtMs = 16.0;
+                if (binding.lastBadgeAnimTime.time_since_epoch().count() > 0) {
+                    dtMs = static_cast<double>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            now - binding.lastBadgeAnimTime).count());
+                    dtMs = std::clamp(dtMs, 1.0, 60.0);
+                }
+                binding.lastBadgeAnimTime = now;
+
+                const double diff = targetBadgeW - binding.animatedBadgeWidth;
+                if (std::abs(diff) <= 0.25) {
+                    binding.animatedBadgeWidth = targetBadgeW;
+                } else {
+                    // 時定数 55ms の指数イーズアウト（約 180〜220ms で滑らかに収束）
+                    const double alpha = 1.0 - std::exp(-dtMs / 55.0);
+                    binding.animatedBadgeWidth += diff * alpha;
+                    badgeAnimating = true;
+                }
+            }
+
+            const bool hostVisible = anyLeftBadge || (binding.animatedBadgeWidth > 0.25);
+            keepBadgeVisibleDuringClose = (!anyLeftBadge && hostVisible);
+            const auto hVis = hostVisible ? xaml::Visibility::Visible : xaml::Visibility::Collapsed;
+            if (leftHost.Visibility() != hVis) {
+                leftHost.Visibility(hVis);
+            }
+            if (hostVisible) {
+                const double refW = std::max(1.0, anyLeftBadge ? targetBadgeW : binding.lastActiveBadgeWidth);
+                const double progress = std::clamp(binding.animatedBadgeWidth / refW, 0.0, 1.0);
+                leftHost.Width(std::max(0.0, binding.animatedBadgeWidth));
+                leftHost.Margin(xaml::Thickness{ 0.0, 0.0, 5.0 * progress, 0.0 });
+                leftHost.Opacity(progress);
+            } else {
+                leftHost.Width(0.0);
+                leftHost.Margin(xaml::Thickness{ 0.0, 0.0, 0.0, 0.0 });
+                leftHost.Opacity(0.0);
             }
         }
     }
-    if (auto pinDot = binding.pinDot.get()) {
-        const bool vis = (showPinDot && !useOverlay && !showPickedColorDot);
-        const auto pVis = vis ? xaml::Visibility::Visible : xaml::Visibility::Collapsed;
-        if (pinDot.Visibility() != pVis) {
-            pinDot.Visibility(pVis);
+
+    // 閉じアニメーション中は直前のアイコン表示を保持し、ふわっと消えながらスペースを閉じる
+    if (!keepBadgeVisibleDuringClose) {
+        if (auto badge = binding.timerBadgeBlock.get()) {
+            const auto targetVis = (showLeftBadge && !useOverlay && !showPickedColorDot)
+                ? xaml::Visibility::Visible
+                : xaml::Visibility::Collapsed;
+            if (badge.Visibility() != targetVis) {
+                badge.Visibility(targetVis);
+            }
+            if (std::abs(badge.Opacity() - targetOpacity) > 0.005) {
+                badge.Opacity(targetOpacity);
+            }
         }
-        if (vis) {
-            if (showLeftBadge) {
-                // ポモドーロ稼働中と重なった場合は、⏱アイコンの右下隅に小さく添えてカフェインと干渉しないようにする
-                pinDot.Width(4.5);
-                pinDot.Height(4.5);
-                pinDot.HorizontalAlignment(xaml::HorizontalAlignment::Right);
-                pinDot.VerticalAlignment(xaml::VerticalAlignment::Bottom);
-                pinDot.Margin(xaml::Thickness{ 0.0, 0.0, -2.0, -1.0 });
-            } else if (showCaffeineDot) {
-                // カフェイン＋ピン留め同時有効時は既存スペース内で縦に 2 つ並べる（下＝ピンク）
-                pinDot.Width(5.0);
-                pinDot.Height(5.0);
-                pinDot.HorizontalAlignment(xaml::HorizontalAlignment::Center);
-                pinDot.VerticalAlignment(xaml::VerticalAlignment::Center);
-                pinDot.Margin(xaml::Thickness{ 0.0, 13.0, 0.0, 0.0 });
-            } else {
-                // ピン留め単独時は左側の上下中央に直径 5.5px の赤ドットを配置
-                pinDot.Width(5.5);
-                pinDot.Height(5.5);
-                pinDot.HorizontalAlignment(xaml::HorizontalAlignment::Center);
-                pinDot.VerticalAlignment(xaml::VerticalAlignment::Center);
-                pinDot.Margin(xaml::Thickness{ 0.0, 0.0, 0.0, 0.0 });
+        if (auto cafDot = binding.caffeineDot.get()) {
+            const bool vis = (showCaffeineDot && !useOverlay && !showPickedColorDot);
+            const auto cVis = vis ? xaml::Visibility::Visible : xaml::Visibility::Collapsed;
+            if (cafDot.Visibility() != cVis) {
+                cafDot.Visibility(cVis);
+            }
+            if (vis) {
+                if (showLeftBadge) {
+                    // ポモドーロ稼働中と重なった場合は、既存スペース内で⏱アイコンの右上隅に小さく添える
+                    cafDot.Width(4.5);
+                    cafDot.Height(4.5);
+                    cafDot.HorizontalAlignment(xaml::HorizontalAlignment::Right);
+                    cafDot.VerticalAlignment(xaml::VerticalAlignment::Top);
+                    cafDot.Margin(xaml::Thickness{ 0.0, -1.0, -2.0, 0.0 });
+                } else if (showPinDot) {
+                    // カフェイン＋ピン留め同時有効時は既存スペース内で縦に 2 つ並べる（上＝オレンジ）
+                    cafDot.Width(5.0);
+                    cafDot.Height(5.0);
+                    cafDot.HorizontalAlignment(xaml::HorizontalAlignment::Center);
+                    cafDot.VerticalAlignment(xaml::VerticalAlignment::Center);
+                    cafDot.Margin(xaml::Thickness{ 0.0, 0.0, 0.0, 13.0 });
+                } else {
+                    // カフェイン単独時は左側の上下中央に直径 5.5px のオレンジドットを配置
+                    cafDot.Width(5.5);
+                    cafDot.Height(5.5);
+                    cafDot.HorizontalAlignment(xaml::HorizontalAlignment::Center);
+                    cafDot.VerticalAlignment(xaml::VerticalAlignment::Center);
+                    cafDot.Margin(xaml::Thickness{ 0.0, 0.0, 0.0, 0.0 });
+                }
+            }
+        }
+        if (auto pinDot = binding.pinDot.get()) {
+            const bool vis = (showPinDot && !useOverlay && !showPickedColorDot);
+            const auto pVis = vis ? xaml::Visibility::Visible : xaml::Visibility::Collapsed;
+            if (pinDot.Visibility() != pVis) {
+                pinDot.Visibility(pVis);
+            }
+            if (vis) {
+                if (showLeftBadge) {
+                    // ポモドーロ稼働中と重なった場合は、⏱アイコンの右下隅に小さく添えてカフェインと干渉しないようにする
+                    pinDot.Width(4.5);
+                    pinDot.Height(4.5);
+                    pinDot.HorizontalAlignment(xaml::HorizontalAlignment::Right);
+                    pinDot.VerticalAlignment(xaml::VerticalAlignment::Bottom);
+                    pinDot.Margin(xaml::Thickness{ 0.0, 0.0, -2.0, -1.0 });
+                } else if (showCaffeineDot) {
+                    // カフェイン＋ピン留め同時有効時は既存スペース内で縦に 2 つ並べる（下＝ピンク）
+                    pinDot.Width(5.0);
+                    pinDot.Height(5.0);
+                    pinDot.HorizontalAlignment(xaml::HorizontalAlignment::Center);
+                    pinDot.VerticalAlignment(xaml::VerticalAlignment::Center);
+                    pinDot.Margin(xaml::Thickness{ 0.0, 13.0, 0.0, 0.0 });
+                } else {
+                    // ピン留め単独時は左側の上下中央に直径 5.5px の赤ドットを配置
+                    pinDot.Width(5.5);
+                    pinDot.Height(5.5);
+                    pinDot.HorizontalAlignment(xaml::HorizontalAlignment::Center);
+                    pinDot.VerticalAlignment(xaml::VerticalAlignment::Center);
+                    pinDot.Margin(xaml::Thickness{ 0.0, 0.0, 0.0, 0.0 });
+                }
+            }
+        }
+        if (auto eyeDot = binding.pickedColorDot.get()) {
+            const bool vis = (showPickedColorDot && !useOverlay);
+            const auto eVis = vis ? xaml::Visibility::Visible : xaml::Visibility::Collapsed;
+            if (eyeDot.Visibility() != eVis) {
+                eyeDot.Visibility(eVis);
+            }
+            if (vis) {
+                const uint8_t r = static_cast<uint8_t>((pickedDotRgb >> 16) & 0xFF);
+                const uint8_t g = static_cast<uint8_t>((pickedDotRgb >> 8) & 0xFF);
+                const uint8_t b = static_cast<uint8_t>(pickedDotRgb & 0xFF);
+                eyeDot.Fill(media::SolidColorBrush(winrt::Windows::UI::Color{ 255, r, g, b }));
             }
         }
     }
-    if (auto eyeDot = binding.pickedColorDot.get()) {
-        const bool vis = (showPickedColorDot && !useOverlay);
-        const auto eVis = vis ? xaml::Visibility::Visible : xaml::Visibility::Collapsed;
-        if (eyeDot.Visibility() != eVis) {
-            eyeDot.Visibility(eVis);
+
+    // テキスト差し替え前の視覚的な実幅を保持（モード／一時テキスト切替時のトランジション開始幅）
+    double prevVisualSlotW = 0.0;
+    if (auto slotFe = binding.slotWidthContainer.get()) {
+        prevVisualSlotW = binding.slotWidthAnim.GetEffectiveWidth(slotFe);
+    }
+
+    bool slotWidthAnimating = false;
+    if (binding.slotWidthAnim.IsAnimating()) {
+        if (auto slotFe = binding.slotWidthContainer.get()) {
+            if (useOverlay || !osAnimEnabled || (cfg.reserveBadgeSpace && visualModeChanged)) {
+                // オーバーレイ突入・OS アニメ無効・余白確保 ON 中のモード切替時は即確定して次状態へ移行
+                binding.slotWidthAnim.Finish(slotFe, binding.origSlotMinWidth, cfg.reserveBadgeSpace, binding.fixedSlotWidth);
+            } else if (!visualModeChanged) {
+                slotWidthAnimating = binding.slotWidthAnim.Step(
+                    slotFe,
+                    binding.origSlotMinWidth,
+                    cfg.reserveBadgeSpace,
+                    binding.fixedSlotWidth,
+                    now);
+            }
+        } else {
+            binding.slotWidthAnim.Finish(nullptr, binding.origSlotMinWidth, cfg.reserveBadgeSpace, binding.fixedSlotWidth);
         }
-        if (vis) {
-            const uint8_t r = static_cast<uint8_t>((pickedDotRgb >> 16) & 0xFF);
-            const uint8_t g = static_cast<uint8_t>((pickedDotRgb >> 8) & 0xFF);
-            const uint8_t b = static_cast<uint8_t>(pickedDotRgb & 0xFF);
-            eyeDot.Fill(media::SolidColorBrush(winrt::Windows::UI::Color{ 255, r, g, b }));
-        }
+    }
+
+    if (badgeAnimating || slotWidthAnimating) {
+        desiredTickMs = std::min(desiredTickMs, 16); // 開閉・伸縮アニメーション中は 60fps で滑らかに駆動
+    }
+
+    // 状態に応じてタイマー間隔を自動調整（チャージ/アニメーション時は 60fps=16ms、点滅時は 30fps=33ms、通常時は省電力）
+    if (binding.timer && binding.currentTickIntervalMs != desiredTickMs) {
+        binding.currentTickIntervalMs = desiredTickMs;
+        binding.timer.Interval(std::chrono::milliseconds(desiredTickMs));
     }
 
     if (useOverlay) {
         binding.wasSteadyNormalClock = false;
+        binding.lastVisualMode = curVisualMode;
         if (auto slotFe = binding.slotWidthContainer.get()) {
-            if (binding.fixedSlotWidth > 20.0 && std::abs(slotFe.MinWidth() - binding.fixedSlotWidth) > 0.5) {
-                slotFe.MinWidth(binding.fixedSlotWidth);
+            if (cfg.reserveBadgeSpace) {
+                if (binding.fixedSlotWidth > 20.0 && std::abs(slotFe.MinWidth() - binding.fixedSlotWidth) > 0.5) {
+                    slotFe.MinWidth(binding.fixedSlotWidth);
+                }
+            } else {
+                // 余白確保 OFF 時でも、オーバーレイ表示中に直前の時計幅より狭く縮んでカクつくのを防ぐ
+                binding.slotWidthAnim.LockActionMinWidth(slotFe, binding.origSlotMinWidth, prevVisualSlotW);
             }
         }
         return;
     }
 
-    // 余裕を持った固定幅（下限 68px、時計幅 + アイコン幅 + 左右マージン）を親スロットに設定し、
-    // 中の StackPanel を中央配置することで通常・タイマー稼働中・ダイヤル・コピーのすべてで横揺れを抑える
+    // ステータスバッジ用の余白確保が ON の場合のみ固定幅スロットを維持し、
+    // OFF の場合は通常時は完全自然幅でスリムに表示しつつ、モード・テキスト変化は共通モジュールで滑らかに補間する
     const bool textAlreadyMatches = (std::wstring_view(tb.Text()) == displayText);
     const bool isSteadyNormalNow = (!isTemporaryMode && !binding.largeTimerFontActive);
 
@@ -779,7 +942,40 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
         }
     };
 
-    if (auto slotFe = binding.slotWidthContainer.get()) {
+    // 余白確保 OFF 時のモード切替／一時テキスト変化後に共通スロット幅アニメを発火するかの判定
+    const bool triggerSlotTransitionAfterText =
+        !cfg.reserveBadgeSpace &&
+        (visualModeChanged ||
+         (curVisualMode == ClockBinding::SlotVisualMode::TemporaryText && !textAlreadyMatches));
+
+    if (binding.slotWidthAnim.IsAnimating() && !triggerSlotTransitionAfterText) {
+        // 共通スロット幅アニメーション中は Width で制御しているため MinWidth の上書きを行わない
+        binding.wasSteadyNormalClock = false;
+    } else if (!cfg.reserveBadgeSpace) {
+        if (auto slotFe = binding.slotWidthContainer.get()) {
+            binding.fixedSlotWidth = 0.0;
+            if (!triggerSlotTransitionAfterText) {
+                if (isSteadyNormalNow) {
+                    if (binding.slotWidthAnim.IsActionLocked()) {
+                        binding.slotWidthAnim.ClearActionLock(slotFe, binding.origSlotMinWidth);
+                    }
+                    if (!anyLeftBadge && !keepBadgeVisibleDuringClose && textAlreadyMatches) {
+                        binding.slotWidthAnim.RecordNormalSlotWidth(slotFe.ActualWidth());
+                    }
+                } else {
+                    binding.slotWidthAnim.LockActionMinWidth(slotFe, binding.origSlotMinWidth, prevVisualSlotW);
+                }
+            }
+        }
+        if (tb.MinWidth() != binding.origMinWidth) {
+            if (binding.origMinWidth <= 0.0) {
+                tb.ClearValue(xaml::FrameworkElement::MinWidthProperty());
+            } else {
+                tb.MinWidth(binding.origMinWidth);
+            }
+        }
+        binding.wasSteadyNormalClock = false;
+    } else if (auto slotFe = binding.slotWidthContainer.get()) {
         // テキスト自体は常に自然幅のまま保ち、中央配置された StackPanel の幅として正確計測できるようにする
         if (tb.MinWidth() != binding.origMinWidth) {
             tb.MinWidth(binding.origMinWidth);
@@ -825,21 +1021,47 @@ void ClockVisualController::UpdateClockTextOnly(ClockBinding& binding, const UCl
         }
     }
 
+    binding.lastVisualMode = curVisualMode;
+
     // 透明度（フェード点滅）を反映
     if (std::abs(tb.Opacity() - targetOpacity) > 0.005) {
         tb.Opacity(targetOpacity);
     }
 
-    if (textAlreadyMatches) {
-        return;
+    if (!textAlreadyMatches) {
+        binding.isApplyingText = true;
+        tb.Text(winrt::hstring(displayText));
+        binding.isApplyingText = false;
     }
 
-    binding.isApplyingText = true;
-    tb.Text(winrt::hstring(displayText));
-    binding.isApplyingText = false;
+    // 余白確保 OFF 時のモード切替／一時テキスト変化に伴う幅変化を共通モジュールで双方向アニメーションする
+    if (triggerSlotTransitionAfterText && prevVisualSlotW > 20.0) {
+        if (auto slotFe = binding.slotWidthContainer.get()) {
+            const bool enteringTemp = (curVisualMode == ClockBinding::SlotVisualMode::TemporaryText);
+            if (!enteringTemp) {
+                binding.slotWidthAnim.ClearActionLock(slotFe, binding.origSlotMinWidth);
+            }
+            const double minTargetW = enteringTemp
+                ? std::max(binding.slotWidthAnim.NormalSlotWidth(), prevVisualSlotW)
+                : 0.0;
+            if (binding.slotWidthAnim.BeginMeasureAndTransition(
+                    slotFe,
+                    binding.origSlotMinWidth,
+                    prevVisualSlotW,
+                    minTargetW,
+                    enteringTemp,
+                    now)) {
+                if (binding.timer && binding.currentTickIntervalMs != 16) {
+                    binding.currentTickIntervalMs = 16;
+                    binding.timer.Interval(std::chrono::milliseconds(16));
+                }
+            }
+        }
+    }
 
-    // 初回や書式変更直後は 1 秒待たずその場で Measure して最終幅を即設定し、起動直後の横幅ジャンプをなくす
-    if (isSteadyNormalNow && binding.fixedSlotWidth <= 20.0) {
+    // 初回や書式・余白確保 ON への変更直後は 1 秒待たずその場で Measure して最終幅を即設定する
+    // （書式を変えずに余白確保 OFF->ON のみ切り替えた場合も textAlreadyMatches に関わらず即計測する）
+    if (cfg.reserveBadgeSpace && !binding.slotWidthAnim.IsAnimating() && isSteadyNormalNow && binding.fixedSlotWidth <= 20.0) {
         if (auto slotFe = binding.slotWidthContainer.get()) {
             tb.Measure(winrt::Windows::Foundation::Size{
                 std::numeric_limits<float>::infinity(),
@@ -956,7 +1178,7 @@ void ClockVisualController::RefreshAllBindingsOnUiThread() {
                 binding->dispatcher.RunAsync(coreui::CoreDispatcherPriority::Normal, [weakSelf, binding, cfg]() {
                     try {
                         if (auto self = weakSelf.lock()) {
-                            if (!self->m_shuttingDown.load()) {
+                            if (!self->m_shuttingDown.load() && !self->m_suspended.load()) {
                                 self->UpdateClockTextOnly(*binding, cfg);
                             }
                         }
@@ -986,7 +1208,7 @@ void ClockVisualController::RequestReloadConfig() {
         if (!binding || !binding->dispatcher) continue;
         binding->dispatcher.RunAsync(coreui::CoreDispatcherPriority::Normal, [weakSelf, binding, newCfg]() {
             auto self = weakSelf.lock();
-            if (!self || self->m_shuttingDown.load()) return;
+            if (!self || self->m_shuttingDown.load() || self->m_suspended.load()) return;
             try {
                 binding->lastTaskbarHeightCheck = {};
                 binding->hasCachedBurstAccent = false;
@@ -995,7 +1217,7 @@ void ClockVisualController::RequestReloadConfig() {
                     binding->currentTickIntervalMs = tickMs;
                     binding->timer.Interval(std::chrono::milliseconds(tickMs));
                 }
-                self->ApplyStyleAndText(*binding, newCfg);
+                self->ApplyStyleAndText(*binding, newCfg, true);
             } catch (...) {
             }
         });
@@ -1085,12 +1307,9 @@ void ClockVisualController::RestoreBindingOnUiThread(ClockBinding& binding) {
         auto savedSlotFe = binding.slotWidthContainer.get();
         auto savedHostPanel = binding.hostStackPanel.get();
         if (savedSlotFe) {
-            if (binding.origSlotMinWidth <= 0.0) {
-                savedSlotFe.ClearValue(xaml::FrameworkElement::MinWidthProperty());
-            } else {
-                savedSlotFe.MinWidth(binding.origSlotMinWidth);
-            }
+            binding.slotWidthAnim.Reset(savedSlotFe, binding.origSlotMinWidth, true);
         }
+        binding.lastVisualMode = ClockBinding::SlotVisualMode::Normal;
         binding.slotWidthContainer = nullptr;
         binding.fixedSlotWidth = 0.0;
 
@@ -1225,27 +1444,38 @@ void ClockVisualController::RestoreBindingOnUiThread(ClockBinding& binding) {
     }
 }
 
-void ClockVisualController::ShutdownAndRestore() {
-    bool expected = false;
-    if (!m_shuttingDown.compare_exchange_strong(expected, true)) {
+void ClockVisualController::DetachExpiredBindingOnUiThread(const std::shared_ptr<ClockBinding>& binding) {
+    if (!binding) {
         return;
     }
 
-    std::vector<std::shared_ptr<ClockBinding>> snapshot;
+    bool removed = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        snapshot.swap(m_bindings);
-        m_observedSeeds.clear();
-        m_qa.pendingTouchpadDelta = 0;
-        m_qa.touchpadDispatchPending = false;
-        m_qa.chargeBurstActive = false;
-        m_qa.chargeLockedUntilExit = false;
-        m_qa.chargeLockedDir = 0;
-        m_qa.originStopBlockedDir = 0;
-        m_qa.originStopUntil = {};
+        auto it = std::find(m_bindings.begin(), m_bindings.end(), binding);
+        if (it != m_bindings.end()) {
+            m_bindings.erase(it);
+            removed = true;
+            // 失効したバインディングが保持していた WH_MOUSE フックは、同一スレッドに残存する別モニター時計へ引き継ぐ
+            if (binding->mouseHook && binding->mouseHookThreadId != 0) {
+                for (const auto& alive : m_bindings) {
+                    if (alive && !alive->mouseHook && alive->mouseHookThreadId == binding->mouseHookThreadId) {
+                        alive->mouseHook = binding->mouseHook;
+                        binding->mouseHook = nullptr;
+                        break;
+                    }
+                }
+            }
+        }
     }
-    SendClockHoverStateToLoader(false);
 
+    if (removed) {
+        RestoreBindingOnUiThread(*binding);
+    }
+}
+
+void ClockVisualController::RestoreBindingsSnapshot(
+    std::vector<std::shared_ptr<ClockBinding>>& snapshot) {
     for (const auto& binding : snapshot) {
         if (!binding || !binding->dispatcher) continue;
 
@@ -1271,6 +1501,95 @@ void ClockVisualController::ShutdownAndRestore() {
             }
         }
     }
+}
+
+void ClockVisualController::SuspendAndRestore() {
+    m_suspended.store(true);
+
+    std::vector<std::shared_ptr<ClockBinding>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        snapshot.swap(m_bindings);
+        m_pendingAttachItems.clear();
+        // XAML ツリー起点 (m_observedSeeds) のみ保持し、ランタイム状態はすべて初期化
+        m_qa = QuickActionRuntime{};
+    }
+    SendClockHoverStateToLoader(false);
+    RestoreBindingsSnapshot(snapshot);
+}
+
+bool ClockVisualController::ResumeFromStandby(IXamlDiagnostics* diag) {
+    if (m_shuttingDown.load()) {
+        return false;
+    }
+
+    // 休止中に uclock.ini が編集されていた場合も最新設定で復帰する
+    const std::wstring latestBaseDir = ipc::ReadAppBaseDirFromSharedState();
+    if (!latestBaseDir.empty()) {
+        m_baseDir = latestBaseDir;
+        m_iniPath = m_baseDir + L"\\uclock.ini";
+    }
+    const UClockConfig latestCfg = ConfigManager::Load(m_iniPath);
+    Logger::Initialize(m_baseDir + L"\\uclock.log", latestCfg.enableLog);
+
+    std::vector<ObservedXamlSeed> seedsSnapshot;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_config = latestCfg;
+        m_qa = QuickActionRuntime{};
+        m_adviseCompleted = true;
+        seedsSnapshot.swap(m_observedSeeds);
+    }
+
+    // 失効した XAML シードの判定（COM 参照解決）はロック外で安全に行う
+    seedsSnapshot.erase(
+        std::remove_if(
+            seedsSnapshot.begin(),
+            seedsSnapshot.end(),
+            [](const ObservedXamlSeed& s) {
+                try {
+                    return !s.dispatcher || !s.element.get();
+                } catch (...) {
+                    return true;
+                }
+            }),
+        seedsSnapshot.end());
+
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_observedSeeds.insert(
+            m_observedSeeds.end(),
+            std::make_move_iterator(seedsSnapshot.begin()),
+            std::make_move_iterator(seedsSnapshot.end()));
+    }
+    m_suspended.store(false);
+
+    // AdviseVisualTreeChange を再実行せず、保持している XAML 起点から即再アタッチする
+    if (AttachViaDiagnosticsFallback(diag) && HasBindings()) {
+        Logger::Info(L"休止状態からタスクバー時計へ即再アタッチしました。");
+        return true;
+    }
+    Logger::Warn(L"休止状態からの再アタッチに失敗しました。");
+    return false;
+}
+
+void ClockVisualController::ShutdownAndRestore() {
+    bool expected = false;
+    if (!m_shuttingDown.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    m_suspended.store(true);
+
+    std::vector<std::shared_ptr<ClockBinding>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        snapshot.swap(m_bindings);
+        m_observedSeeds.clear();
+        m_pendingAttachItems.clear();
+        m_qa = QuickActionRuntime{};
+    }
+    SendClockHoverStateToLoader(false);
+    RestoreBindingsSnapshot(snapshot);
 }
 
 } // namespace uclock::core

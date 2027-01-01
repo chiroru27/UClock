@@ -342,14 +342,15 @@ void RestoreOpenExplorerFolders(const std::vector<SavedExplorerFolder>& folders)
     }
 }
 
-// エクスプローラー再起動確認ダイアログの共通実装（フォルダ再表示チェック付き）
+// エクスプローラー再起動確認ダイアログの共通実装（フォルダ再表示チェック・詳細折りたたみ対応）
 bool PromptRestartExplorerDialog(
     const wchar_t* windowTitle,
     const wchar_t* mainInstruction,
     const wchar_t* content,
     const wchar_t* confirmButtonText,
     size_t openFolderCount,
-    bool& outRestoreFolders) {
+    bool& outRestoreFolders,
+    const wchar_t* expandedInfo = nullptr) {
     outRestoreFolders = (openFolderCount > 0);
 
     INITCOMMONCONTROLSEX icc{};
@@ -372,6 +373,11 @@ bool PromptRestartExplorerDialog(
     if (openFolderCount > 0) {
         cfg.dwFlags |= TDF_VERIFICATION_FLAG_CHECKED;
         cfg.pszVerificationText = verifyText.c_str();
+    }
+    if (expandedInfo && expandedInfo[0] != L'\0') {
+        cfg.pszExpandedInformation = expandedInfo;
+        cfg.pszCollapsedControlText = L"詳細を表示";
+        cfg.pszExpandedControlText = L"詳細を隠す";
     }
     cfg.pszWindowTitle = windowTitle;
     cfg.pszMainIcon = TD_INFORMATION_ICON;
@@ -409,6 +415,21 @@ bool PromptRestartExplorerForUpdate(size_t openFolderCount, bool& outRestoreFold
         L"再起動して適用",
         openFolderCount,
         outRestoreFolders);
+}
+
+// 休止中コアが不在または応答しなかった場合の安全フォールバック用エクスプローラー再起動確認ダイアログ
+bool PromptRestartExplorerForReload(size_t openFolderCount, bool& outRestoreFolders) {
+    return PromptRestartExplorerDialog(
+        L"UClock の起動確認",
+        L"エクスプローラを再起動して UClock を起動しますか？",
+        L"前回の終了後、エクスプローラが再起動されていません。\n"
+        L"Windows の仕様上、同じセッションで UClock を再起動する際は、タスクバーへ安全に再接続するためエクスプローラの再起動が必要です。",
+        L"再起動して起動",
+        openFolderCount,
+        outRestoreFolders,
+        L"UClock は通常終了時にすべての処理とフックを停止して標準状態へ戻りますが、"
+        L"Windows の仕様上、一度タスクバーへ読み込まれた拡張機能はエクスプローラ再起動までメモリから解放されません。"
+        L"そのまま再接続するとエクスプローラが不安定になる場合があるため、事前にエクスプローラを再起動してから接続します。");
 }
 
 // Shift + 終了時のエクスプローラー再起動確認ダイアログ
@@ -708,6 +729,8 @@ int WINAPI wWinMain(
 
     // IPC 同期イベントを作成（すべて手動リセットまたは用途に応じて初期化）
     HANDLE hShutdownEvent = CreateEventW(nullptr, TRUE, FALSE, uclock::ipc::kShutdownEventName);
+    HANDLE hFullShutdownEvent = CreateEventW(nullptr, TRUE, FALSE, uclock::ipc::kFullShutdownEventName);
+    HANDLE hResumeEvent = CreateEventW(nullptr, FALSE, FALSE, uclock::ipc::kResumeEventName);
     HANDLE hReadyEvent = CreateEventW(nullptr, TRUE, FALSE, uclock::ipc::kReadyEventName);
     HANDLE hCleanupDoneEvent = CreateEventW(nullptr, TRUE, FALSE, uclock::ipc::kCleanupDoneEventName);
     HANDLE hReloadEvent = CreateEventW(nullptr, FALSE, FALSE, uclock::ipc::kReloadConfigEventName);
@@ -731,7 +754,8 @@ int WINAPI wWinMain(
         sizeof(uclock::ipc::SharedActionState),
         uclock::ipc::kSharedActionStateMapName);
 
-    if (!hShutdownEvent || !hReadyEvent || !hCleanupDoneEvent || !hReloadEvent ||
+    if (!hShutdownEvent || !hFullShutdownEvent || !hResumeEvent ||
+        !hReadyEvent || !hCleanupDoneEvent || !hReloadEvent ||
         !hOpenSettingsEvent || !hOpenQuickActionEvent || !hCancelTimerEvent ||
         !hUpdateHintEvent || !hLoaderCommandEvent ||
         !hEyedropperSlotChangedEvent || !hEyedropperResultEvent ||
@@ -754,6 +778,8 @@ int WINAPI wWinMain(
         if (hReloadEvent) CloseHandle(hReloadEvent);
         if (hCleanupDoneEvent) CloseHandle(hCleanupDoneEvent);
         if (hReadyEvent) CloseHandle(hReadyEvent);
+        if (hResumeEvent) CloseHandle(hResumeEvent);
+        if (hFullShutdownEvent) CloseHandle(hFullShutdownEvent);
         if (hShutdownEvent) CloseHandle(hShutdownEvent);
         if (SUCCEEDED(coHr)) CoUninitialize();
         CloseHandle(hMutex);
@@ -845,6 +871,8 @@ int WINAPI wWinMain(
             WaitForSingleObject(hCleanupDoneEvent, 1500);
         }
         ResetEvent(hShutdownEvent);
+        ResetEvent(hFullShutdownEvent);
+        ResetEvent(hResumeEvent);
         ResetEvent(hShutdownRestartEvent);
         ResetEvent(hReadyEvent);
         ResetEvent(hCleanupDoneEvent);
@@ -874,13 +902,43 @@ int WINAPI wWinMain(
             }
             shadowCoreDllPath = PrepareShadowCoreDll(coreDllPath);
         }
-        // 更新版 UClockCore.dll を上書き起動した場合、旧ハッシュの DLL が explorer.exe 内に残っていると
-        // XAML Diagnostics 側でクラッシュするため、事前検知して確認のうえ安全に再起動してから接続する
+        // explorer.exe 内に前回の UClockCore*.dll が残っている場合:
+        // - 同一バージョンで休止待機中コアが生存していれば、InitializeXamlDiagnosticsEx を呼ばず即再開する
+        //   （確認ダイアログなし・エクスプローラー再起動なし・Windows.UI.Xaml.dll 再接続クラッシュ 0%）
+        // - 別バージョン（アップデート）または休止コア不在時は、確認ダイアログのうえ安全に再起動して接続する
         std::vector<SavedExplorerFolder> foldersToRestore;
-        if (uclock::loader::XamlInjector::HasConflictingCoreDllLoaded(explorerPid, shadowCoreDllPath)) {
+        bool resumedFromStandby = false;
+        const auto loadedState =
+            uclock::loader::XamlInjector::DetectLoadedCoreDllState(explorerPid, shadowCoreDllPath);
+
+        if (loadedState == uclock::loader::LoadedCoreDllState::SameVersion) {
+            HANDLE hStandbyMarker = OpenEventW(SYNCHRONIZE, FALSE, uclock::ipc::kCoreStandbyEventName);
+            if (hStandbyMarker) {
+                CloseHandle(hStandbyMarker);
+                uclock::Logger::Info(L"休止待機中の UClockCore を検出しました。再注入せず即再開します。");
+                ResetEvent(hReadyEvent);
+                ResetEvent(hCleanupDoneEvent);
+                SetEvent(hResumeEvent);
+                HANDLE resumeWait[2] = { hReadyEvent, hCleanupDoneEvent };
+                const DWORD resumeRes = WaitForMultipleObjects(2, resumeWait, FALSE, 5000);
+                if (resumeRes == WAIT_OBJECT_0) {
+                    uclock::Logger::Info(L"休止状態からの再接続が完了しました。");
+                    resumedFromStandby = true;
+                } else if (resumeRes == WAIT_OBJECT_0 + 1) {
+                    uclock::Logger::Warn(L"休止中コアの再アタッチに失敗しました。安全のため再起動確認へ切り替えます。");
+                } else {
+                    uclock::Logger::Warn(L"休止中コアからの応答がタイムアウトしました。安全のため再起動確認へ切り替えます。");
+                }
+            }
+        }
+
+        if (!resumedFromStandby && loadedState != uclock::loader::LoadedCoreDllState::None) {
             std::vector<SavedExplorerFolder> openFolders = CaptureOpenExplorerFolders();
             bool shouldRestore = false;
-            if (!PromptRestartExplorerForUpdate(openFolders.size(), shouldRestore)) {
+            const bool confirmed = (loadedState == uclock::loader::LoadedCoreDllState::DifferentVersion)
+                ? PromptRestartExplorerForUpdate(openFolders.size(), shouldRestore)
+                : PromptRestartExplorerForReload(openFolders.size(), shouldRestore);
+            if (!confirmed) {
                 uclock::Logger::Info(L"ユーザーがエクスプローラー再起動をキャンセルしたため起動を中止します。");
                 running = false;
                 break;
@@ -888,6 +946,7 @@ int WINAPI wWinMain(
             if (shouldRestore) {
                 foldersToRestore = std::move(openFolders);
             }
+            SetEvent(hFullShutdownEvent);
             const DWORD oldPid = explorerPid;
             RestartExplorerProcess(oldPid);
 
@@ -907,11 +966,14 @@ int WINAPI wWinMain(
             if (!running || explorerPid == 0) {
                 break;
             }
+            ResetEvent(hFullShutdownEvent);
             // タスクバーの XAML 初期化が落ち着くまで少し待ってからクリーン注入する
             Sleep(800);
         }
 
-        const HRESULT hr = uclock::loader::XamlInjector::InjectTap(explorerPid, shadowCoreDllPath);
+        const HRESULT hr = resumedFromStandby
+            ? S_OK
+            : uclock::loader::XamlInjector::InjectTap(explorerPid, shadowCoreDllPath);
         if (FAILED(hr)) {
             if (!foldersToRestore.empty()) {
                 RestoreOpenExplorerFolders(foldersToRestore);
@@ -1026,6 +1088,11 @@ int WINAPI wWinMain(
                 uclock::loader::ElementSearchTool::CancelIfActive();
                 uclock::loader::EyedropperTool::CancelIfActive();
                 uclock::loader::WindowPinTool::CancelIfActive();
+                if (uclock::loader::WindowPinTool::PruneAndCountPinnedWindows() > 0) {
+                    int remaining = 0;
+                    uclock::loader::WindowPinTool::UnpinWindowByHandle(0, remaining);
+                    uclock::Logger::Info(L"終了に伴い、UClock でピン留めしていたウィンドウを解除しました。");
+                }
                 uclock::loader::HintTooltipWindow::Hide();
                 uclock::loader::SettingsWindow::CloseIfOpen();
                 uclock::loader::QuickActionWindow::CloseIfOpen();
@@ -1047,9 +1114,15 @@ int WINAPI wWinMain(
                 uclock::loader::ElementSearchTool::CancelIfActive();
                 uclock::loader::EyedropperTool::CancelIfActive();
                 uclock::loader::WindowPinTool::CancelIfActive();
+                if (uclock::loader::WindowPinTool::PruneAndCountPinnedWindows() > 0) {
+                    int remaining = 0;
+                    uclock::loader::WindowPinTool::UnpinWindowByHandle(0, remaining);
+                    uclock::Logger::Info(L"終了に伴い、UClock でピン留めしていたウィンドウを解除しました。");
+                }
                 uclock::loader::HintTooltipWindow::Hide();
                 uclock::loader::SettingsWindow::CloseIfOpen();
                 uclock::loader::QuickActionWindow::CloseIfOpen();
+                SetEvent(hFullShutdownEvent);
                 SetEvent(hShutdownEvent);
                 WaitForSingleObject(hCleanupDoneEvent, 5000);
                 if (hExplorer) {
@@ -1437,6 +1510,11 @@ int WINAPI wWinMain(
     uclock::loader::ElementSearchTool::CancelIfActive();
     uclock::loader::EyedropperTool::CancelIfActive();
     uclock::loader::WindowPinTool::CancelIfActive();
+    if (uclock::loader::WindowPinTool::PruneAndCountPinnedWindows() > 0) {
+        int remaining = 0;
+        uclock::loader::WindowPinTool::UnpinWindowByHandle(0, remaining);
+        uclock::Logger::Info(L"終了に伴い、UClock でピン留めしていたウィンドウを解除しました。");
+    }
     uclock::loader::HintTooltipWindow::Shutdown();
     uclock::loader::SettingsWindow::CloseIfOpen();
     uclock::loader::QuickActionWindow::CloseIfOpen();
@@ -1468,6 +1546,8 @@ int WINAPI wWinMain(
     CloseHandle(hReloadEvent);
     CloseHandle(hCleanupDoneEvent);
     CloseHandle(hReadyEvent);
+    CloseHandle(hResumeEvent);
+    CloseHandle(hFullShutdownEvent);
     CloseHandle(hShutdownEvent);
     if (SUCCEEDED(coHr)) {
         CoUninitialize();

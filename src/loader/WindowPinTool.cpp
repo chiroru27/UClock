@@ -34,25 +34,63 @@ bool IsWindowCloaked(HWND hwnd) {
     return false;
 }
 
-bool IsExcludedWindowClass(HWND hwnd) {
+enum class WindowClassFilter {
+    Normal,
+    Skip,          // UWP CoreWindow や UClock 自身の補助窓（背後探索を継続）
+    BlockExcluded, // タスクバーやデスクトップ（背後の誤選択を防ぐため探索打ち切り）
+};
+
+WindowClassFilter ClassifyWindowClass(HWND hwnd) {
     wchar_t cls[128]{};
     if (GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls))) <= 0) {
-        return true;
+        return WindowClassFilter::BlockExcluded;
     }
     if (_wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
         _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
         _wcsicmp(cls, L"Progman") == 0 ||
         _wcsicmp(cls, L"WorkerW") == 0 ||
-        _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
         _wcsicmp(cls, L"NotifyIconOverflowWindow") == 0 ||
         _wcsicmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0) {
-        return true;
+        return WindowClassFilter::BlockExcluded;
     }
-    // UClock 自身の補助ウィンドウ・設定ウィンドウを除外
-    if (wcsncmp(cls, L"UClock_", 7) == 0) {
-        return true;
+    if (_wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+        wcsncmp(cls, L"UClock_", 7) == 0) {
+        return WindowClassFilter::Skip;
     }
-    return false;
+    return WindowClassFilter::Normal;
+}
+
+bool IsExcludedWindowClass(HWND hwnd) {
+    return ClassifyWindowClass(hwnd) != WindowClassFilter::Normal;
+}
+
+// 映像オーバーレイ・字幕/OSD・不可視ツール窓など、本体ウィンドウの上に重なる無題補助窓かを判定する
+bool IsOverlayLikeWindow(HWND hwnd, LONG_PTR style, LONG_PTR exStyle) {
+    const bool hasTitle = (GetWindowTextLengthW(hwnd) > 0);
+    if (hasTitle) {
+        return false;
+    }
+    const bool isTool = (exStyle & WS_EX_TOOLWINDOW) != 0;
+    const bool isNoActivate = (exStyle & WS_EX_NOACTIVATE) != 0;
+    const bool hasCaption = (style & WS_CAPTION) == WS_CAPTION;
+    return isTool || isNoActivate || !hasCaption;
+}
+
+// オーナー (GW_OWNER) を持つ補助／オーバーレイ窓から、可視の本体トップレベルウィンドウへ辿る
+HWND ResolveVisibleOwnerMainWindow(HWND hwnd) {
+    HWND resolved = nullptr;
+    HWND cur = hwnd;
+    for (int depth = 0; depth < 16 && cur; ++depth) {
+        HWND owner = GetWindow(cur, GW_OWNER);
+        if (!owner || owner == cur || !IsWindow(owner)) {
+            break;
+        }
+        cur = owner;
+        if (IsWindowVisible(cur) && !IsIconic(cur) && !IsWindowCloaked(cur) && !IsExcludedWindowClass(cur)) {
+            resolved = cur;
+        }
+    }
+    return resolved;
 }
 
 struct EnumTargetContext {
@@ -61,6 +99,7 @@ struct EnumTargetContext {
     HWND catcherHwnd = nullptr;
     HWND tipHwnd = nullptr;
     HWND found = nullptr;
+    HWND fallbackOverlay = nullptr;
 };
 
 BOOL CALLBACK EnumTopLevelAtPointProc(HWND hwnd, LPARAM lParam) {
@@ -69,9 +108,20 @@ BOOL CALLBACK EnumTopLevelAtPointProc(HWND hwnd, LPARAM lParam) {
     if (hwnd == ctx->catcherHwnd || hwnd == ctx->tipHwnd) return TRUE;
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
 
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if ((exStyle & WS_EX_TRANSPARENT) != 0 && (exStyle & WS_EX_LAYERED) != 0) {
+
+    // クリック透過ウィンドウや完全透明 (alpha == 0) のレイヤードオーバーレイを除外
+    if ((exStyle & WS_EX_TRANSPARENT) != 0) {
         return TRUE;
+    }
+    if ((exStyle & WS_EX_LAYERED) != 0) {
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags) &&
+            (flags & LWA_ALPHA) != 0 && alpha == 0) {
+            return TRUE;
+        }
     }
     if (IsWindowCloaked(hwnd)) return TRUE;
 
@@ -79,15 +129,33 @@ BOOL CALLBACK EnumTopLevelAtPointProc(HWND hwnd, LPARAM lParam) {
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid == ctx->selfPid) return TRUE;
 
+    const WindowClassFilter clsFilter = ClassifyWindowClass(hwnd);
+    if (clsFilter == WindowClassFilter::Skip) {
+        return TRUE;
+    }
+
     RECT rc{};
     if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
         if (!GetWindowRect(hwnd, &rc)) return TRUE;
     }
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return TRUE;
     if (!PtInRect(&rc, ctx->pt)) return TRUE;
 
-    if (IsExcludedWindowClass(hwnd)) {
+    if (clsFilter == WindowClassFilter::BlockExcluded) {
         // タスクバーやデスクトップが最前面なら、その背後のウィンドウを誤選択しないようここで探索終了
         return FALSE;
+    }
+
+    // 映像表示・OSD 等の無題オーバーレイ窓に当たった場合は、オーナー本体への解決または背後探索を優先する
+    if (IsOverlayLikeWindow(hwnd, style, exStyle)) {
+        if (HWND ownerMain = ResolveVisibleOwnerMainWindow(hwnd)) {
+            ctx->found = ownerMain;
+            return FALSE;
+        }
+        if (!ctx->fallbackOverlay) {
+            ctx->fallbackOverlay = hwnd;
+        }
+        return TRUE;
     }
 
     ctx->found = hwnd;
@@ -102,14 +170,16 @@ HWND FindPinnableWindowAtPoint(POINT pt, HWND catcherHwnd, HWND tipHwnd) {
     ctx.catcherHwnd = catcherHwnd;
     ctx.tipHwnd = tipHwnd;
     EnumWindows(EnumTopLevelAtPointProc, reinterpret_cast<LPARAM>(&ctx));
-    if (!ctx.found) {
+
+    HWND candidate = ctx.found ? ctx.found : ctx.fallbackOverlay;
+    if (!candidate) {
         return nullptr;
     }
-    HWND root = GetAncestor(ctx.found, GA_ROOT);
+    HWND root = GetAncestor(candidate, GA_ROOT);
     if (root && IsWindow(root) && !IsExcludedWindowClass(root)) {
         return root;
     }
-    return ctx.found;
+    return candidate;
 }
 
 bool IsWindowTopmost(HWND hwnd) {

@@ -34,6 +34,7 @@ struct UClockConfig {
     double marginRight = 0.0;
     double marginBottom = 0.0;
     bool relaxParentClip = true;
+    bool reserveBadgeSpace = true; // ステータスバッジ用の余白を常に確保する（横揺れ防止）
 
     // [QuickAction]
     // DoubleClickAction: None / OpenSettings / CopySnippet / StartTimer / ExecuteShortcut / ToggleCaffeine / StartEyedropper / StartWindowPin
